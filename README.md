@@ -154,4 +154,4 @@ Validation checks the calls and never changes them.
 
 ## License
 
-MIT; see [LICENSE](LICENSE).
+MIT
