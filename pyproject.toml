@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "denovocall"
+dynamic = ["version"]
+description = "Call small de novo variants in one trio from child liftasm VCFs, trio assemblies and HiFi or ONT reads."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Zezhen Du" }]
+requires-python = ">=3.10"
+dependencies = ["pysam", "edlib"]
+
+[project.scripts]
+denovocall = "denovocall.cli:run"
+denovocall-report = "denovocall.report:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "denovocall.program.VERSION" }

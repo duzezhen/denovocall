@@ -1,0 +1,19 @@
+# Changelog
+
+## v0.1-r1 (first public release) (2026-11-24)
+
+### Added
+
+- `denovocall`: small de novo variants (SNVs and indels under 50 bp) of one trio from the child's liftasm VCFs, the trio's haplotype assemblies and HiFi or ONT reads, written as `calls.vcf.gz` on the reference; `calls.tsv` lists every candidate that passes the trio filters, with why it is not a call.
+- Trio filters on the assemblies and reads of each person; `--child-min`, `--vaf` and `--parent-min` re-filter without rescoring.
+- `--panel`: alleles seen in unrelated haplotypes (e.g. HPRC) are marked `panel_shared`.
+- Validation that never changes the calls: offspring transmission (`transmission.tsv`) and `--truth` (`truth.tsv`).
+- `steps.tsv` and the end of the log: how many candidates each filter removes and how many are left.
+- `report.html`: one offline page with the filters, the calls with their offspring, the other candidates by filter, the truth and the column notes, with search and sorting; `denovocall-report OUT [LOG]` writes it again.
+- Local or slurm/sge/pbs/lsf runs (`-t`, `-j`, `--run`) whose calls and tables do not depend on them; a rerun with the same inputs resumes.
+- `--minimap2` and `--samtools` choose the programs. `src/denovocall/program.py` holds the name, version and date that `-h`, `-V` and the log show.
+- Layout: the package is in `src/denovocall/`; run `python denovocall.py` from a clone, or `pip install .` for the commands `denovocall` and `denovocall-report`.
+
+### Fixed
+
+- Offspring haplotype alignments are named by the call queries again, so a rerun with other calls (e.g. a new `--child-min`) aligns them anew. Before, offspring reads overwrote that key and the old alignments were reused.

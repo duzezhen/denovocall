@@ -1,0 +1,7 @@
+"""What denovocall is and which version: shown by -h and -V and at the top of the log."""
+NAME = "denovocall"
+DESCRIPTION = "Call small de novo variants in one trio from child liftasm VCFs, trio assemblies and HiFi or ONT reads."
+VERSION = "0.1-r1"
+DATE = "2026/11/24"
+AUTHOR = "Zezhen Du"
+NOTE = "First public release."
