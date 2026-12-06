@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import sys
 import textwrap
 import time
@@ -27,14 +28,16 @@ from .truth import match_truth
 from .tsv import write_table
 
 # --ROLE-PLATFORM{suffix}: the Reads field (fastq, or the target of a BAM) it gives, its file and its help
-READ_OPTIONS = {"": ("fastq", "FQ", "{} reads, aligned where no BAM is given"),
-                "-bam": ("native", "BAM", "{} reads aligned to own H1+H2"),
-                "-ref-bam": ("reference", "BAM", "{} reads aligned to the reference")}
+READ_OPTIONS = {"": ("fastq", "FQ", "{platform} reads used to build missing BAMs"),
+                "-bam": ("native", "BAM", "{platform} BAM on the {role}'s diploid genome"),
+                "-ref-bam": ("reference", "BAM", "{platform} BAM on the reference")}
 OFFSPRING_OPTIONS = {  # Offspring field: option, files after NAME, help
     "fastas": ("--offspring", ("H1", "H2"), "haplotype FASTAs"),
-    "hifi": ("--offspring-hifi", ("FQ",), "HiFi reads, aligned here to the reference"),
+    "hifi": ("--offspring-hifi", ("FQ",), "HiFi reads for missing alignments"),
+    "hifi_bam": ("--offspring-hifi-bam", ("BAM",), "HiFi BAM on the offspring's diploid genome"),
     "hifi_ref_bam": ("--offspring-hifi-ref-bam", ("BAM",), "HiFi BAM on the reference"),
-    "ont": ("--offspring-ont", ("FQ",), "ONT reads, aligned here to the reference"),
+    "ont": ("--offspring-ont", ("FQ",), "ONT reads for missing alignments"),
+    "ont_bam": ("--offspring-ont-bam", ("BAM",), "ONT BAM on the offspring's diploid genome"),
     "ont_ref_bam": ("--offspring-ont-ref-bam", ("BAM",), "ONT BAM on the reference"),
 }
 CALL_FIELDS = ["chrom", "pos", "id", "ref", "alt", "type", "filter", "origin", *ROLES]  # then panel, if given
@@ -56,7 +59,7 @@ STAGE_NOTES = {  # the steps, in order
 }
 CALL_NOTES = {
     "calls.tsv": "candidates passing the trio filters; PASS rows are the calls in calls.vcf.gz",
-    "chrom pos ref alt": "the variant on the reference, as in calls.vcf.gz (. if not placed)",
+    "chrom pos ref alt": "1-based reference position and alleles for every uniquely placed candidate. REF = ALT for a reference match. An empty allele uses a flanking base when available or - at an unpaddable edge. A dot indicates no unique placement",
     "id": "h1_79491_0_1: H1 VCF, line 79491, allele 0, difference 1 (line from 1, the others from 0)",
     "type": "SNV or indel",
     "filter": "PASS, or why it is not a call (several joined by ;)",
@@ -75,22 +78,36 @@ CALL_NOTES = {
 
 
 class AppendTagged(argparse.Action):
-    """Append (CONST, values) to DEST, so that several options fill one list."""
     def __call__(self, parser, namespace, values, option_string=None):
         setattr(namespace, self.dest, [*(getattr(namespace, self.dest) or []), (self.const, values)])
 
 
-def parse_args():
+class AdvancedHelp(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        build_parser(advanced=True).print_help()
+        parser.exit()
+
+
+def build_parser(advanced=False):
+    def ont_help(text):
+        return f"{text} (beta)" if advanced else argparse.SUPPRESS
+
     pad = " " * len(f"usage: {NAME} ")
+    width = shutil.get_terminal_size().columns
+    description = f"{textwrap.fill(DESCRIPTION, width)}\n\nVersion: {VERSION}\nDate:    {DATE}"
+    epilog = "Example: --run 'slurm:--mem=64G --time=23:59:00'"
+    if advanced:
+        description += f"\nNote:    {NOTE}"
+        epilog = ("HiFi and ONT reads are counted together when both are supplied.\n"
+                  "ONT chemistry: detected, or set by :r9 or :r10 after any ONT file of a person.\n" + epilog)
     p = argparse.ArgumentParser(
-        description=f"{textwrap.fill(DESCRIPTION, 80)}\n\nVersion: {VERSION}\nDate:    {DATE}\nNote:    {NOTE}",
+        description=description,
         prog=NAME, add_help=False, allow_abbrev=False,
-        formatter_class=lambda prog: argparse.RawDescriptionHelpFormatter(prog, max_help_position=37, width=80),
+        formatter_class=lambda prog: argparse.RawDescriptionHelpFormatter(prog, max_help_position=37, width=width),
         usage="%(prog)s [options] --out DIR --reference FA --vcf VCF1 VCF2\n"
               f"{pad}--child NAME H1 H2 --father NAME H1 H2 --mother NAME H1 H2\n"
               f"{pad}and reads of each person (--ROLE-hifi FQ, ...)",
-        epilog="ONT chemistry: detected, or set by :r9 or :r10 after any ONT file of a person.\n"
-               "Example: --run 'slurm:--mem=64G --time=23:59:00'")
+        epilog=epilog)
     g = p.add_argument_group("input")
     g.add_argument("--out", type=Path, required=True, metavar="DIR", help="output directory; rerun the same to resume")
     g.add_argument("--reference", required=True, metavar="FA", help="reference FASTA (e.g. GRCh38) of the calls")
@@ -98,12 +115,14 @@ def parse_args():
     for role in ROLES:
         g.add_argument("--" + role, nargs=3, required=True, metavar=("NAME", "H1", "H2"), help=f"{role} name in the VCFs, haplotype FASTAs")
     for role in ROLES:
-        note = " (at least one per person; HiFi and ONT are counted together)" if role == "child" else ""
+        note = " (at least one read input per person)" if role == "child" else ""
         g = p.add_argument_group(f"reads of the {role}{note}")
         for platform, label in PLATFORMS.items():
             for suffix, (field, metavar, text) in READ_OPTIONS.items():
-                g.add_argument(f"--{role}-{platform}{suffix}", action=AppendTagged, dest="read_files", const=(role, platform, field), metavar=metavar, help=text.format(label))
-    g = p.add_argument_group("filters (a rerun with new values reuses evidence.tsv)")
+                help_text = text.format(platform=label, role=role)
+                g.add_argument(f"--{role}-{platform}{suffix}", action=AppendTagged, dest="read_files", const=(role, platform, field),
+                               metavar=metavar, help=ont_help(help_text) if platform == "ont" else help_text)
+    g = p.add_argument_group("filters")
     g.add_argument("--child-min", type=int, default=DEFAULTS["child_min"], metavar="INT", help="min child reads with the new allele [%(default)s]")
     g.add_argument("--vaf", type=float, default=DEFAULTS["vaf"], metavar="FLOAT", help="min fraction of child reads with it [%(default)s]")
     g.add_argument("--parent-min", type=int, default=DEFAULTS["parent_min"], metavar="INT", help="min parent reads with other alleles [%(default)s]")
@@ -111,7 +130,8 @@ def parse_args():
     g.add_argument("--panel", nargs="+", action="extend", metavar="FA", help="haplotype FASTAs (or lists), e.g. HPRC")
     g = p.add_argument_group("validation (never changes the calls; an offspring is a child of the child)")
     for field, (option, files, text) in OFFSPRING_OPTIONS.items():
-        g.add_argument(option, nargs=1+len(files), action=AppendTagged, dest="offspring_files", const=field, metavar=("NAME", *files), help=text)
+        g.add_argument(option, nargs=1+len(files), action=AppendTagged, dest="offspring_files", const=field, metavar=("NAME", *files),
+                       help=ont_help(text) if field.startswith("ont") else text)
     g.add_argument("--truth", metavar="VCF", help="known de novo variants, on the reference")
     g = p.add_argument_group("software")
     for tool in TOOLS:
@@ -120,8 +140,14 @@ def parse_args():
     g.add_argument("-t", dest="threads", type=int, default=4, metavar="INT", help="threads per job [%(default)s]")
     g.add_argument("-j", dest="jobs", type=int, default=1, metavar="INT", help="jobs run at once [%(default)s]")
     g.add_argument("--run", default="local", metavar="MODE", help=f"local, or {'/'.join(SCHEDULERS)}[:OPTS] [%(default)s]")
-    g.add_argument("-V", "--version", action="version", version=f"{NAME} {VERSION}", help="show the version")
-    g.add_argument("-h", "--help", action="help", help="show this help")
+    g.add_argument("-v", "--version", action="version", version=f"{NAME} {VERSION}", help="show the version")
+    g.add_argument("-h", "--help", action="help", help="show basic options")
+    g.add_argument("-H", "--advanced", action=AdvancedHelp, nargs=0, help="show all options, including advanced options")
+    return p
+
+
+def parse_args():
+    p = build_parser()
     a = p.parse_args()
     if min(a.threads, a.jobs, a.child_min, a.parent_min) < 1 or not 0 <= a.vaf <= 1:
         p.error("-t, -j, --child-min and --parent-min must be >= 1 and --vaf in [0, 1]")
@@ -189,7 +215,7 @@ def collect_reads(a, p):
                 (fastq, native, reference), chemistry = split_chemistry([fastq, native, reference], f"{role} {a.names[role]}", p)
             reads[role][platform] = Reads(fastq, {"native": native, "reference": reference}, chemistry)
         if not reads[role]:
-            p.error(f"the {role} needs reads: --{role}-hifi FQ, --{role}-ont FQ or a BAM of them")
+            p.error(f"the {role} needs reads: give --{role}-hifi FQ or a HiFi BAM (see -H for advanced options)")
     return reads
 
 
@@ -205,10 +231,10 @@ def collect_offspring(a, p):
     for name, o in sorted(given.items()):
         if "/" in name or name in {"", ".", "..", *a.names.values()}:
             p.error(f"offspring name {name!r} must be a plain name that differs from the trio's")
-        for fastq, bam in (("hifi", "hifi_ref_bam"), ("ont", "ont_ref_bam")):
-            if o[fastq] and o[bam]:
-                p.error(f"offspring {name}: give {OFFSPRING_OPTIONS[fastq][0]} or {OFFSPRING_OPTIONS[bam][0]}, not both")
-        (o["ont"], o["ont_ref_bam"]), o["ont_chemistry"] = split_chemistry([o["ont"], o["ont_ref_bam"]], f"offspring {name}", p)
+        if (o["hifi_bam"] or o["ont_bam"]) and not o["fastas"]:
+            p.error(f"a diploid BAM for {name} needs --offspring {name} H1 H2")
+        files, o["ont_chemistry"] = split_chemistry([o["ont"], o["ont_bam"], o["ont_ref_bam"]], f"offspring {name}", p)
+        o["ont"], o["ont_bam"], o["ont_ref_bam"] = files
         offspring[name] = Offspring(**o)
     return offspring
 
@@ -236,7 +262,7 @@ def list_inputs(a):
     files += [x for r in ROLES for platform, reads in a.reads[r].items() for x in list_read_files(name_read_options(r, platform), reads)]
     for name, o in a.offspring.items():
         files += [(f"--offspring {name}", path) for path in o.fastas or ()]
-        files += [(f"{OFFSPRING_OPTIONS[k][0]} {name}", getattr(o, k)) for k in ("hifi", "hifi_ref_bam", "ont", "ont_ref_bam")]
+        files += [(f"{OFFSPRING_OPTIONS[k][0]} {name}", getattr(o, k)) for k in OFFSPRING_OPTIONS if k != "fastas"]
     return [(option, path) for option, path in files if path]
 
 
@@ -253,11 +279,6 @@ def open_assemblies(assemblies, reference, inputs, stack):
 
 
 def prepare_bams(reads, names, fas, paths, folder):
-    """Return {(role, technology, target): (BAM, index or None)} for the READS of each person.
-
-    A given BAM is used as is; a missing one is aligned, and a BAM without an index indexed, as jobs
-    (mapping.plan_bams), with the files made here in FOLDER/ROLE.
-    """
     reference = ((paths["reference", 0],), dict(zip(fas["reference", 0].references, fas["reference", 0].lengths)))
     bams, jobs, checks = {}, [], []
     for role, platforms in reads.items():
@@ -282,14 +303,8 @@ def prepare_bams(reads, names, fas, paths, folder):
 
 
 def label_calls(passing, panel, reference):
-    """Return the calls.tsv rows, sorted like the VCF, and the count of PASS and of each filter reason.
-
-    The filter of a row is PASS for the VCF records, otherwise the reasons it is not one. Of the
-    candidates of one event on the reference, the first in evidence order is the VCF record. PANEL is None
-    without --panel.
-    """
     lifted = {row["id"]: lift_reference_alleles(row, reference) for row in passing}
-    event = {k: event_key(reference, site) for k, (site, _) in lifted.items() if site}
+    event = {k: event_key(reference, site) for k, (site, reason) in lifted.items() if reason is None}
     shared = {k for k, (n, _) in (panel or {}).items() if n}
     shared_events = {event[k] for k in shared if k in event}
     kept = {}  # event -> id of its VCF record
@@ -297,7 +312,7 @@ def label_calls(passing, panel, reference):
     for row in passing:
         site, reason = lifted[row["id"]]
         reasons = ["panel_shared"] if row["id"] in shared or event.get(row["id"]) in shared_events else []
-        if not site:
+        if reason:
             reasons.append(reason)
         elif not reasons and kept.setdefault(event[row["id"]], row["id"]) != row["id"]:
             reasons.append(f"same_event_as_{kept[event[row['id']]]}")
@@ -315,8 +330,6 @@ def label_calls(passing, panel, reference):
 
 
 def count_steps(statuses, rows):
-    """Return the steps.tsv rows, the candidates left after each step: the decide_status STATUSES (counts, PASS
-    included; a parental assembly is the genome step, the rest reads), then the first filter of each calls.tsv row."""
     left, steps = statuses.total(), [[statuses.total(), 0, "input", "."]]
     first = Counter("same_event_as_ID" if f.startswith("same_event_as_") else f for f in (r["filter"].split(";")[0] for r in rows) if f != "PASS")
     same = first.pop("same_event_as_ID", 0)
@@ -346,8 +359,6 @@ def log_steps(steps):
 
 
 def write_calls(outdir, rows, with_panel, reference):
-    """Write the ROWS of label_calls to calls.tsv, with the panel column if WITH_PANEL, and the PASS rows to
-    calls.vcf.gz."""
     fields = CALL_FIELDS + ["panel"] * with_panel + SITE_FIELDS
     notes = {k: v for k, v in CALL_NOTES.items() if with_panel or "panel" not in k}
     write_table(outdir / "calls.tsv", fields, ([r[k] for k in fields] for r in rows), notes)
@@ -415,15 +426,14 @@ def main():
         log_items([("Rows of calls.tsv", len(rows)), ("PASS (calls.vcf.gz)", counts.pop("PASS", 0)), *((f"Filter {k}", v) for k, v in counts.most_common())])
         if counts:
             log_item("A row with several filters counts under each")
-        calls = [r for r in rows if r["filter"] == "PASS"]
         if a.truth or a.offspring:
-            log_step("Validating the calls")
+            log_step("Validating candidates")
             if a.truth:
                 found, total = match_truth(rows, a.truth, fas["reference", 0], results)
                 log_items([("Truth alleles called (PASS)", f"{found}/{total}")])
             if a.offspring:
-                statuses = assess_transmission(calls, a.offspring, fas["reference", 0], fasta_paths["reference", 0], offspring_dir, results)
-                w = len(str(len(calls)))
+                statuses = assess_transmission(rows, passing, a.offspring, fas, fasta_paths["reference", 0], offspring_dir, results)
+                w = len(str(len(rows)))
                 log_items((name, f"{c['transmitted']:{w}} transmitted, {c['not_transmitted']:{w}} not transmitted, {c['uncertain']:{w}} uncertain") for name, c in statuses.items())
                 log_item("Details in transmission.tsv")
         else:
@@ -436,7 +446,6 @@ def main():
 
 
 def run():
-    """Run main(); log an error or an interrupt in one line, without a traceback."""
     try:
         main()
     except KeyboardInterrupt:

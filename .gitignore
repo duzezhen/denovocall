@@ -1,8 +1,13 @@
 __pycache__/
 *.py[cod]
 .venv/
+test/
+tests/
+[0-9][0-9]-test/
+test_*.py
+*_test.py
+.pytest_cache/
 build/
 dist/
 *.egg-info/
-handoff/
 .DS_Store

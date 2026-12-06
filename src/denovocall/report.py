@@ -144,7 +144,7 @@ details.notes{border-top:1px solid var(--grid)}details.notes:last-child{border-b
 details.notes summary{padding:12px 0;font-weight:500}
 dl{display:grid;grid-template-columns:max-content 1fr;gap:6px 28px;margin:0 0 16px 18px}
 dt{font:12px/1.7 ui-monospace,SFMono-Regular,Menlo,monospace}dd{margin:0;color:var(--ink2)}
-#tip{position:fixed;z-index:4;max-width:380px;padding:8px 11px;border-radius:8px;background:var(--surface);
+#tip{white-space:pre-line;position:fixed;z-index:4;max-width:380px;padding:8px 11px;border-radius:8px;background:var(--surface);
 color:var(--ink);border:1px solid var(--border);font-size:12px;line-height:1.5;pointer-events:none;
 word-break:break-word;box-shadow:0 6px 24px rgba(0,0,0,.12);opacity:0;transition:opacity .12s}
 #tip.on{opacity:1}
@@ -308,20 +308,14 @@ def format_link(value):
     return f'<td class="mono"><a href="#{escape(value)}">{escape(value)}</a></td>' if value != "." else "<td>.</td>"
 
 
-def format_filter(value):
-    """Return the filter cell; each same_event_as_ID links to the row of ID."""
-    reasons = (f'{SAME_EVENT}<a href="#{escape(x[len(SAME_EVENT):])}">{escape(x[len(SAME_EVENT):])}</a>' if x.startswith(SAME_EVENT) else escape(x) for x in value.split(";"))
-    return f'<td>{";".join(reasons)}</td>'
-
-
 def format_mark(word, text, tip="", more=""):
     """Return a cell with the symbol of WORD (a status) and TEXT (HTML)."""
     mark, tone = MARKS[word]
     return f'<td class="{tone}"{attribute("data-tip", tip)}{more}><span class="mark">{mark}</span>{text}</td>'
 
 
-def format_offspring(name, row):
-    """Return the cell of a call in offspring NAME: status and reads; the haplotypes too where the reads tell
+def format_offspring(row):
+    """Return the cell for one offspring: status and reads; the haplotypes too where the reads tell
     nothing (none, or no informative read) or the status is uncertain."""
     if row is None:
         return '<td class="dim">.</td>'
@@ -330,22 +324,30 @@ def format_offspring(name, row):
     text = escape(reads) if reads != "." or haplotypes == "." else ""
     if weak and haplotypes != ".":
         text += f'<span class="h">{escape(haplotypes)}</span>'
-    tip = f"{name}: {status.replace('_', ' ')} · reads {reads} · haplotypes H1|H2 {haplotypes}"
+    allele = {"1": "candidate allele", "0": "other allele", ".": "unclear"}
+    assembly = " · ".join(f"H{i} {allele[h]}" for i, h in enumerate(haplotypes.split("|"), 1))
+    lines = ["Assembly: " + (assembly if "|" in haplotypes else "not assessed")]
+    if reads != ".":
+        label = "Unique reads" if "diploid_reads" in row else "Reads"
+        lines.append(f"{label}: {reads} support the candidate")
+    for target, label in (("diploid", "Diploid BAM"), ("reference", "Reference BAM")):
+        if target + "_reads" in row:
+            value = row[target + "_reads"]
+            evidence = f"{value} ({row[target + '_status']})" if value != "." else "not assessed"
+            lines.append(f"{label}: {evidence}")
     more = attribute("data-k", f"{TRANSMISSION.index(status)} {reads}")
     more += "" if weak else attribute("data-h", haplotypes)
-    return format_mark(status, text, tip, more)
+    return format_mark(status, text, "\n".join(lines), more)
 
 
-def list_call_columns(fields, tips, with_filter):
-    """Return the columns of calls.tsv rows before the offspring, grouped; filter only WITH_FILTER."""
+def list_call_columns(fields, tips):
+    """Return the variant and trio evidence columns shared by both candidate tables."""
     tip = lambda *f: " · ".join(dict.fromkeys(tips[x] for x in f if x in tips))
     variant = "Variant (reference)"
     columns = [Column("chrom:pos", tip("chrom", "pos"), format_locus, variant),
                Column("ref → alt", tip("ref", "alt"), format_alleles, variant),
                Column("type", tip("type"), lambda r: f"<td>{escape(r['type'])}</td>", variant),
                Column("id", tip("id"), lambda r: f'<td class="mono dim">{escape(r["id"])}</td>', variant)]
-    if with_filter:
-        columns.append(Column("filter", tip("filter"), lambda r: format_filter(r["filter"]), variant))
     columns.append(Column("origin", tip("origin"), lambda r: f'<td><i class="dot {escape(r["origin"])}"></i>{escape(r["origin"])}</td>', "Haplotype of origin"))
     columns += [Column(f, tip(f), lambda r, f=f: format_reads(r[f], "" if f == "child" else "quiet"), "Reads, new allele / informative") for f in ("child", "father", "mother")]
     if "panel" in fields:
@@ -372,7 +374,7 @@ def list_offspring_columns(calls, transmission):
     group, columns = "Offspring, status · reads", []
     for o in names:
         k = sum(by_call.get(c["id"], {}).get(o, {}).get("status") == "transmitted" for c in calls)
-        columns.append(Column(escape(o), f"{o}: {k} of {count(len(calls), 'call')} transmitted", lambda r, o=o: format_offspring(o, by_call.get(r["id"], {}).get(o)), group))
+        columns.append(Column(escape(o), f"{o}: {k} of {count(len(calls), 'candidate')} with the allele in this offspring", lambda r, o=o: format_offspring(by_call.get(r["id"], {}).get(o)), group))
     columns.append(Column("total", "offspring the call is transmitted to", lambda r: format_reads(f"{passed[r['id']]}/{len(names)}"), group))
     return columns, names, by_call, sum(1 for v in passed.values() if v)
 
@@ -396,19 +398,26 @@ def format_section(anchor, title, total, lead, content):
     return f'<section id="{anchor}"><h2>{title}{n}</h2><p class="lead">{lead}</p>{content}</section>'
 
 
-def format_groups(rows, columns, reasons):
+def format_groups(rows, columns, reasons, words=list_words):
     """Return the rows that are not PASS, one closed group per filter value (same_event_as_ID as one)."""
     groups = {}
-    for r in rows:
-        if r["filter"] != "PASS":
-            key = tuple(SAME_EVENT + "ID" if x.startswith(SAME_EVENT) else x for x in r["filter"].split(";"))
-            groups.setdefault(key, []).append(r)
-    return "".join(
-        '<details class="group"><summary>' + "".join(f'<span class="chip">{escape(x)}</span>' for x in key)
-        + f'<span class="n" data-total="{len(g):,}">{len(g):,}</span>'
-        + f'<span class="why">{escape("; ".join(reasons.get(x, "") for x in key))}</span></summary>'
-        + format_table(columns, g, list_words, True) + "</details>"
-        for key, g in sorted(groups.items(), key=lambda kv: -len(kv[1]))) or '<p class="empty">None.</p>'
+    for row in rows:
+        key = tuple(SAME_EVENT + "ID" if x.startswith(SAME_EVENT) else x for x in row["filter"].split(";"))
+        groups.setdefault(key, []).append(row)
+    sections = []
+    for key, group in sorted(groups.items(), key=lambda item: -len(item[1])):
+        group_columns = columns
+        if SAME_EVENT + "ID" in key:
+            def kept_call(row):
+                reason = next(x for x in row["filter"].split(";") if x.startswith(SAME_EVENT))
+                return format_link(reason[len(SAME_EVENT):])
+            group_columns = [*columns, Column("same event as", "Kept call", kept_call, "On the reference")]
+        chips = "".join(f'<span class="chip">{escape(x)}</span>' for x in key)
+        why = escape("; ".join(reasons.get(x, "") for x in key))
+        sections.append(f'<details class="group"><summary>{chips}<span class="n" data-total="{len(group):,}">'
+                        f'{len(group):,}</span><span class="why">{why}</span></summary>'
+                        + format_table(group_columns, group, words, True) + "</details>")
+    return "".join(sections) or '<p class="empty">None.</p>'
 
 
 def format_fact(value, label):
@@ -532,12 +541,16 @@ def write_report(results, names=None, command=None):
     facts = [format_fact(f"{len(calls):,}", " · ".join(["call" if len(calls) == 1 else "calls",
                                                         *(f"{types[t]:,} {t}" for t in ("SNV", "indel") if types[t])])),
              *([format_origins(calls)] if calls else [])]
-    columns, words, offspring = list_call_columns(fields, tips, False), list_words, []
+    columns, words, offspring = list_call_columns(fields, tips), list_words, []
+    filtered = [r for r in rows if r["filter"] != "PASS"]
+    others = list_call_columns(fields, tips)
     key = []
     if "transmission.tsv" in tables:
         t_notes, _, transmission = tables["transmission.tsv"]
         more, offspring, by_call, k = list_offspring_columns(calls, transmission)
         columns += more
+        if any(r["id"] in by_call for r in filtered):
+            others += list_offspring_columns(filtered, transmission)[0]
         words = lambda r: list_words(r, *(v for t in by_call.get(r["id"], {}).values() for v in t.values()),
                                      *(t["status"].replace("_", " ") for t in by_call.get(r["id"], {}).values()))
         if calls and offspring:
@@ -546,14 +559,14 @@ def write_report(results, names=None, command=None):
             key += ["<b>offspring</b>", *(f'<span class="{MARKS[s][1]}"><span class="mark">{MARKS[s][0]}</span>{s.replace("_", " ")}</span>' for s in TRANSMISSION)]
             key += ["H1|H2 haplotypes in grey where reads tell nothing"] if "haplotypes" in t_notes else []
     columns += list_site_columns(fields, tips)
-    others = list_call_columns(fields, tips, True) + list_site_columns(fields, tips)
+    others += list_site_columns(fields, tips)
     sections = [format_steps(tables["steps.tsv"][0], tables["steps.tsv"][2])] if "steps.tsv" in tables else []
     sections += [format_section("calls", "Calls", len(calls), "The records of calls.vcf.gz; all have filter PASS.",
                                (f'<div class="key">{"".join(f"<span>{k}</span>" for k in key)}</div>' if key else "")
                                + format_table(columns, calls, words, True)),
                 format_section("other", "Other candidates", len(rows) - len(calls),
                                "Rows of calls.tsv that are not calls, by filter.",
-                               format_groups(rows, others, reasons))]
+                               format_groups(filtered, others, reasons, words))]
     if "truth.tsv" in tables:
         section, found = format_truth(*tables["truth.tsv"])
         total = len(tables["truth.tsv"][2])

@@ -1,0 +1,15 @@
+name: denovocall
+channels:
+  - conda-forge
+  - bioconda
+  - nodefaults
+dependencies:
+  - python>=3.10
+  - pysam
+  - python-edlib
+  - samtools>=1.16
+  - minimap2>=2.27
+  - gzip
+  - pip
+  - pip:
+      - -e .

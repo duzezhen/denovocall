@@ -183,9 +183,10 @@ def pad_vcf_alleles(fa, chrom, start, ref, alt):
 
 
 def lift_reference_alleles(row, fa):
-    """Return (VCF (chrom, pos1, ref, alt), None) for a variant, or (None, why there is none).
+    """Return the reference representation (chrom, pos1, ref, alt) and any filter reason.
 
-    A variant is an ALT of the reference only if its unique interval there holds a counterallele.
+    Only an unplaced candidate has no site. When a VCF padding base is unavailable,
+    report the original interval and use "-" for an empty allele.
     """
     if not row["chrom"]:
         return None, "no_reference_placement"
@@ -194,12 +195,18 @@ def lift_reference_alleles(row, fa):
     alt, counters = row["alt"], row["others"].split(",")
     if row["strand"] == "-":
         alt, counters = revcomp(alt), [revcomp(s) for s in counters]
+    edit = chrom, start, ref, alt
+    reason = None
     if ref == alt:
-        return None, "reference_has_new_allele"
-    if ref not in counters:
-        return None, "reference_third_allele"
-    site = pad_vcf_alleles(fa, *normalize_edit(fa, chrom, start, ref, alt))
-    return site, None if site else "reference_contig_edge"
+        reason = "reference_has_new_allele"
+    elif ref not in counters:
+        reason = "reference_third_allele"
+    else:
+        edit = normalize_edit(fa, *edit)
+    site = pad_vcf_alleles(fa, *edit)
+    if site is None:
+        return (chrom, start + 1, ref or "-", alt or "-"), reason or "reference_contig_edge"
+    return site, reason
 
 
 def event_key(fa, site):
