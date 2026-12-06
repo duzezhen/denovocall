@@ -1,0 +1,21 @@
+_denovocall_complete() {
+    local cur=${COMP_WORDS[COMP_CWORD]} option
+    COMPREPLY=()
+    [[ $cur == -* || ( -z $cur && $COMP_CWORD -eq 1 ) ]] || return 0
+
+    local options=(
+        --out --reference --vcf --child --father --mother
+        --{child,father,mother}-{hifi,ont}{,-bam,-ref-bam}
+        --child-min --vaf --parent-min --panel --truth
+        --offspring --offspring-{hifi,ont}{,-bam,-ref-bam}
+        --minimap2 --samtools -t -j --run
+        -h --help -H --advanced -v --version
+    )
+    for option in "${options[@]}"; do
+        if [[ $option == "$cur"* ]]; then
+            COMPREPLY+=("$option")
+        fi
+    done
+}
+
+complete -o default -F _denovocall_complete denovocall

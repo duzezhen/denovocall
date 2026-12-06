@@ -27,10 +27,13 @@ def match_truth(rows, truth_vcf, fa, outdir):
             for i, alt in enumerate(rec.alts or (), 1):
                 if (gt is None or i in gt) and not set(rec.ref.upper() + alt.upper()) - set("ACGT"):
                     expected.add(normalize_edit(fa, rec.chrom, rec.pos-1, rec.ref, alt))
-    observed = {}  # allele -> (id, filter) of its first calls.tsv row: the VCF record comes first
+    observed = {}
     for r in rows:
-        if r["chrom"] != ".":
-            observed.setdefault(normalize_edit(fa, r["chrom"], r["pos"]-1, r["ref"], r["alt"]), (r["id"], r["filter"]))
+        if r["chrom"] == "." or r["ref"] == r["alt"] or "-" in (r["ref"], r["alt"]):
+            continue
+        key = normalize_edit(fa, r["chrom"], r["pos"]-1, r["ref"], r["alt"])
+        if key not in observed or r["filter"] == "PASS":
+            observed[key] = (r["id"], r["filter"])
     rank = {c: i for i, c in enumerate(fa.references)}
     table = [(*pad_vcf_alleles(fa, *key), *observed.get(key, (".", "."))) for key in expected]
     write_table(outdir / "truth.tsv", ("chrom", "pos", "ref", "alt", "id", "filter"), sorted(table, key=lambda t: (rank.get(t[0], len(rank)), *t)), NOTES)

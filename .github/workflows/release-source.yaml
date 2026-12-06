@@ -1,0 +1,93 @@
+name: Release to Bioconda
+
+on:
+  release:
+    types: [published, released]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Stable GitHub Release tag (e.g. v0.1-r2)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bioconda-release-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+
+jobs:
+  source:
+    if: >-
+      github.repository == 'duzezhen/denovocall' &&
+      ((github.event_name == 'release' && !github.event.release.prerelease) ||
+       (github.event_name == 'workflow_dispatch' && github.ref_name == github.event.repository.default_branch))
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      sha256: ${{ steps.asset.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify the release and attach its tagged source
+        id: asset
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ $RELEASE_TAG =~ ^v[0-9]+(\.[0-9]+)+-r[0-9]+$ ]] || { echo "Expected a tag such as v0.1-r2"; exit 1; }
+          release=$(gh release view "$RELEASE_TAG" --json tagName,isDraft,isPrerelease,assets)
+          jq -e --arg tag "$RELEASE_TAG" '.tagName == $tag and (.isDraft or .isPrerelease | not)' <<< "$release" >/dev/null
+          out="$RUNNER_TEMP/source"
+          bash .github/scripts/package_release.sh "$RELEASE_TAG" "$out"
+          archive="denovocall-$RELEASE_TAG-src.tar.gz"
+          if ! jq -e --arg name "$archive" 'any(.assets[]; .name == $name)' <<< "$release" >/dev/null; then
+            gh release upload "$RELEASE_TAG" "$out/$archive"
+          fi
+          gh release download "$RELEASE_TAG" --pattern "$archive" --dir "$RUNNER_TEMP/verified"
+          cmp "$out/$archive" "$RUNNER_TEMP/verified/$archive"
+          digest=$(sha256sum "$RUNNER_TEMP/verified/$archive")
+          echo "sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
+
+      - name: Save the ready-to-submit recipe
+        uses: actions/upload-artifact@v4
+        with:
+          name: bioconda-denovocall-${{ env.RELEASE_TAG }}
+          path: |
+            ${{ runner.temp }}/source/meta.yaml
+            ${{ runner.temp }}/source/run_test.sh
+          if-no-files-found: error
+          overwrite: true
+
+  update:
+    needs: source
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: bioconda/bioconda-recipes
+          ref: master
+          path: bioconda
+          sparse-checkout: recipes/denovocall
+          persist-credentials: false
+      - name: Propose the update to Bioconda
+        working-directory: bioconda
+        env:
+          GH_TOKEN: ${{ secrets.BIOCONDA_PR_TOKEN }}
+          SOURCE_SHA256: ${{ needs.source.outputs.sha256 }}
+        run: '"$CONDA/bin/python" ../.github/scripts/update_bioconda.py'

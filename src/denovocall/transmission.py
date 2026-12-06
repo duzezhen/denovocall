@@ -1,80 +1,64 @@
-"""Check which of the child's own children carry each call, from reads on the reference or haplotype assemblies."""
+"""Assess alleles in the child's offspring using reference and personal diploid alignments."""
 from collections import Counter, defaultdict, namedtuple
 from contextlib import ExitStack
 
-from .candidates import REPEAT_FLANK, slide_range, trim_alleles
-from .evidence import (CONTEXT_FLANK, MIN_LOG_BF, build_contexts, classify_sequence, fetch_segment, list_unclear_technologies, log_bf, recruit_reads)
-from .mapping import (Reads, asm5_command, check_contigs, choose_technology, open_bam, open_fasta, plan_bams, sign_files)
+from .evidence import (MIN_LOG_BF, READ_PAD, SKIP_FLAGS, build_contexts, classify_sequence, fetch_context,
+                       fetch_segment, list_unclear_technologies, log_bf, parse_variant)
+from .mapping import Reads, asm5_command, check_contigs, choose_technology, open_bam, open_fasta, plan_bams, sign_files
 from .population import PANEL_FLANK, SPAN, write_queries
-from .projection import lift_interval, passes_paf_filters, read_cs, read_hit, revcomp
+from .projection import MIN_MAPQ, lift_interval, passes_paf_filters, read_cs, read_hit, revcomp
 from .submit import submit, threads
 from .tsv import write_table
 
 CARRIER_DEPTH, CARRIER_READS, CARRIER_FRACTION = 5, 3, .2
-NONCARRIER_DEPTH = 8  # counterallele reads, with no candidate read
-HAPLOTYPE_GT = {"v": "1", "r": "0"}  # haplotype labels as a genotype; unclear or not placed is "."
+NONCARRIER_DEPTH = 8
+HAPLOTYPE_GT = {"v": "1", "r": "0", "u": "."}
+Offspring = namedtuple("Offspring", "fastas hifi hifi_ref_bam ont ont_ref_bam ont_chemistry hifi_bam ont_bam",
+                       defaults=(None, None))
+Site = namedtuple("Site", "reference contexts unclear ref_contexts")
 NOTES = {
-    "transmission.tsv": "each call (calls.vcf.gz) in each offspring (child of the child)",
-    "chrom pos id ref alt": "the call, as in calls.vcf.gz",
+    "transmission.tsv": "one row per calls.tsv candidate and offspring, including filtered candidates",
+    "chrom pos id ref alt": "candidate fields from calls.tsv",
+    "filter": "original filter in calls.tsv",
+    "child_site": "position on the child's haplotype",
+    "reference_site": "placed interval on the reference, zero-based, end exclusive, with strand",
     "offspring": "offspring name",
-    "reads": "reads with the new allele / informative reads (. if no reads given)",
-    "haplotypes": "offspring H1|H2 in input order, not by parent: 1 new allele, 0 other allele, . unclear or not found",
-    "status": "transmitted, not_transmitted or uncertain; clear reads decide, else the haplotypes unless reads "
-              "contradict them",
+    "reads": "candidate / informative molecules across both targets, counted once per technology and read name",
+    "diploid_reads reference_reads": "candidate / informative reads on this target (. if unavailable or unplaced)",
+    "diploid_status reference_status": "read evidence on this target: carrier, noncarrier, uncertain, or . if unavailable",
+    "haplotypes": "offspring H1|H2 in input order: 1 candidate, 0 counterallele, . unclear or unplaced",
+    "status": "transmitted = offspring carries the allele; parental source and de novo origin require separate evidence. "
+              "Conflicting target calls are uncertain",
 }
 
-# the inputs of one offspring: haplotype FASTAs, HiFi FASTQ, HiFi BAM on the reference, ONT FASTQ, ONT BAM on
-# the reference (each may be None) and the ONT chemistry set by a :r9 or :r10 suffix (None to detect it)
-Offspring = namedtuple("Offspring", "fastas hifi hifi_ref_bam ont ont_ref_bam ont_chemistry")
-# LOCUS (chrom, start, end) on the reference, the whole repeat for an indel; CONTEXTS, those of build_contexts to
-# compare reads and haplotypes with both alleles; UNCLEAR, the ONT technologies whose reads do not count there
-CallSite = namedtuple("CallSite", "locus contexts unclear")
 
-
-def build_call_site(fa, call):
-    """Return the CallSite of a call on the reference FastaFile FA."""
-    chrom, pos, ref, alt = call["chrom"], int(call["pos"])-1, call["ref"], call["alt"]
-    end = pos + len(ref)
-    # Compare whole repeats, as for the trio, so that anchors lie outside the repeat.
-    flank = REPEAT_FLANK + CONTEXT_FLANK
-    lo0 = max(0, pos - flank)
-    length = fa.get_reference_length(chrom)
-    seq = fa.fetch(chrom, lo0, min(length, end + flank)).upper()
-    p, a, b = trim_alleles(pos - lo0, ref.upper(), alt.upper())
-    lo, hi = slide_range(seq, p, a, b)
-    cand = seq[lo:p] + b + seq[p+len(a):hi]
-    contexts = build_contexts(seq[:lo] + cand + seq[hi:], lo, lo + len(cand), [seq[lo:hi]])
-    unclear = list_unclear_technologies(cand, [seq[lo:hi]])
-    return CallSite((chrom, lo0 + lo, lo0 + hi), contexts, unclear)
-
-
-def fetch_call_query(fa, locus):
-    """Return the reference sequence PANEL_FLANK bases around a call LOCUS, placed on the haplotypes, and the locus
-    (start, end) in it."""
-    chrom, lo, hi = locus
-    q0 = max(0, lo - PANEL_FLANK)
-    return fa.fetch(chrom, q0, min(fa.get_reference_length(chrom), hi + PANEL_FLANK)).upper(), lo - q0, hi - q0
-
-
-def genotype_reads(bams, site):
-    """Return (candidate reads, counterallele reads, carrier|noncarrier|uncertain) at a CallSite from the
-    (technology, BAM) pairs BAMS; reads of an unclear technology do not count."""
-    reads = {}
-    for technology, bam in bams:
-        recruit_reads(bam, site.locus, None, reads, technology)
-    labels = ["u" if t in site.unclear else classify_sequence(r[0], site.contexts) for (t, _), r in reads.items()]
-    v, r = labels.count("v"), labels.count("r")
-    gt = "uncertain"
-    if v+r >= CARRIER_DEPTH and v >= CARRIER_READS and v >= CARRIER_FRACTION*(v+r) and log_bf(v, v+r) >= MIN_LOG_BF:
-        gt = "carrier"
-    elif r >= NONCARRIER_DEPTH and v == 0:
-        gt = "noncarrier"
-    return v, r, gt
+def candidate_sites(passing, fas):
+    """Use child-oriented alleles, including a distinct reference allele among the alternatives."""
+    queries, sites = {}, {}
+    reference = fas["reference", 0]
+    for row in passing:
+        variant = parse_variant(row)
+        seq, lo, hi = fetch_context(variant, fas, PANEL_FLANK)
+        counters = variant["others"]
+        locus, ref_contexts = None, []
+        if row["chrom"]:
+            locus = (row["chrom"], int(row["start"]), int(row["end"]), row["strand"])
+            segment, (start, end) = fetch_segment(reference, *locus[:3])
+            if locus[3] == "-":
+                segment, start, end = revcomp(segment), len(segment) - end, len(segment) - start
+            allele, candidate = segment[start:end], seq[lo:hi]
+            if allele != candidate and allele not in counters:
+                counters = [*counters, allele]
+            ref_seq = segment[:start] + candidate + segment[end:]
+            ref_contexts = build_contexts(ref_seq, start, start + len(candidate), counters)
+        queries[row["id"]] = (seq, lo, hi)
+        sites[row["id"]] = Site(locus, build_contexts(seq, lo, hi, counters),
+                                list_unclear_technologies(seq[lo:hi], counters), ref_contexts)
+    return queries, sites
 
 
 def place_calls(paf, queries):
-    """Return {call id: (contig, start, end, strand)} for calls with one confident placement in a haplotype, from
-    the PAF of the QUERIES of fetch_call_query.
+    """Return the unique placement of each child candidate window on one offspring haplotype.
 
     As for the panel, the alignment must span the locus by SPAN on both sides, and the bases just
     outside the locus are lifted through it.
@@ -96,92 +80,195 @@ def genotype_haplotype(fa, placement, contexts):
         return "u"
     contig, lo, hi, strand = placement
     segment, focus = fetch_segment(fa, contig, lo, hi)
-    if strand == "-":  # compare in the orientation of the reference query only
+    if strand == "-":  # compare in the orientation of the child query
         segment, focus = revcomp(segment), (len(segment) - focus[1], len(segment) - focus[0])
     return classify_sequence(segment, contexts, focus, both_strands=False)
 
 
-def decide_transmission(reads, haplotypes):
-    """Return transmitted, not_transmitted or uncertain. Decisive reads always stand; otherwise haplotypes
-    decide unless reads contradict them (no candidate read for a carrier, a candidate read for a noncarrier)."""
-    v, r, gt = reads or (None, None, "uncertain")
-    if gt != "uncertain":
-        return "transmitted" if gt == "carrier" else "not_transmitted"
-    if "v" in haplotypes and (reads is None or v > 0 or r == 0):
-        return "transmitted"
-    if haplotypes == ["r", "r"] and (reads is None or v == 0):
-        return "not_transmitted"
+def query_interval(read, lo, hi):
+    """Locate the aligned bases directly outside [lo, hi) in the stored BAM sequence."""
+    ref, query = read.reference_start, 0
+    left = None
+    for op, length in read.cigartuples:
+        if op in (0, 7, 8):  # M, =, X
+            if ref <= lo - 1 < ref + length:
+                left = query + lo - ref
+            if ref <= hi < ref + length:
+                return (left, query + hi - ref) if left is not None else None
+            ref += length
+            query += length
+        elif op in (2, 3):  # deletion or reference skip
+            ref += length
+        elif op in (1, 4):  # insertion or soft clip
+            query += length
+        if ref > hi:
+            break
+    return None
+
+
+def read_evidence(bams, locus, contexts, unclear):
+    """Label molecules at the placed locus. Missing inputs/placement and zero support are distinct."""
+    if not bams or not locus:
+        return None
+    labels = defaultdict(set)
+    contig, lo, hi, strand = locus
+    for technology, bam in bams:
+        if technology in unclear:
+            continue
+        for read in bam.fetch(contig, max(0, lo - 1), min(hi + 1, bam.get_reference_length(contig))):
+            if read.flag & SKIP_FLAGS or read.is_qcfail or read.mapping_quality < MIN_MAPQ or not read.query_sequence:
+                continue
+            if read.reference_start >= lo or read.reference_end <= hi:
+                continue
+            interval = query_interval(read, lo, hi)
+            if interval is None:
+                continue
+            start, end = interval
+            offset = max(0, start - READ_PAD)
+            seq = read.query_sequence[offset:end + READ_PAD]
+            focus = (start - offset, end - offset)
+            if strand == "-":
+                seq, focus = revcomp(seq), (len(seq) - focus[1], len(seq) - focus[0])
+            label = classify_sequence(seq, contexts, focus, both_strands=False)
+            if label != "u":
+                labels[technology, read.query_name].add(label)
+    return labels
+
+
+def counts(*sources):
+    """Return candidate and counterallele counts; ambiguous molecules abstain."""
+    if all(source is None for source in sources):
+        return None
+    votes = defaultdict(set)
+    for source in sources:
+        for name, labels in (source or {}).items():
+            votes[name].update(labels)
+    return sum(v == {"v"} for v in votes.values()), sum(v == {"r"} for v in votes.values())
+
+
+def read_status(support):
+    if support is None:
+        return "."
+    v, r = support
+    if v + r >= CARRIER_DEPTH and v >= CARRIER_READS and v >= CARRIER_FRACTION * (v + r) and log_bf(v, v + r) >= MIN_LOG_BF:
+        return "carrier"
+    if v == 0 and r >= NONCARRIER_DEPTH:
+        return "noncarrier"
     return "uncertain"
 
 
-def genotype_offspring(calls, sites, bams, haplotypes):
-    """Yield (read counts or None, haplotype labels, status) of each call in one offspring, from BAMS, its
-    (technology, open BAM) pairs, and HAPLOTYPES, the (FastaFile, {call id: placement}) of each haplotype."""
-    for c in calls:
-        site = sites[c["id"]]
-        reads = genotype_reads(bams, site) if bams else None
-        labels = [genotype_haplotype(hfa, placed.get(c["id"]), site.contexts) for hfa, placed in haplotypes]
-        yield reads, labels, decide_transmission(reads, labels)
+def fraction(support):
+    return f"{support[0]}/{sum(support)}" if support is not None else "."
 
 
-def assess_transmission(calls, offspring, fa, reference, offspring_dir, results_dir):
-    """Write transmission.tsv: for each call and offspring, the read counts, the haplotype genotype and a
-    status. Return {offspring: count of each status}.
+def genotype(site, key, haplotypes, bams):
+    loci = [placed.get(key) for fa, placed in haplotypes]
+    alleles = [genotype_haplotype(fa, locus, site.contexts) for (fa, _), locus in zip(haplotypes, loci)]
+    native = [read_evidence(bams["native"], locus, site.contexts, site.unclear) for locus in loci]
+    ref = read_evidence(bams["reference"], site.reference, site.ref_contexts, site.unclear)
+    diploid_counts, ref_counts = counts(*native), counts(ref)
+    diploid_status, ref_status = read_status(diploid_counts), read_status(ref_counts)
+    per_hap = [counts(labels) or (0, 0) for labels in native]
+    if diploid_status == "carrier" and not any(a == "v" and v >= CARRIER_READS for a, (v, _) in zip(alleles, per_hap)):
+        diploid_status = "uncertain"
+    if diploid_status == "noncarrier" and not (alleles == ["r", "r"] and all(r >= 3 for _, r in per_hap)):
+        diploid_status = "uncertain"
+    decisive = {diploid_status, ref_status} & {"carrier", "noncarrier"}
+    status = "uncertain"
+    if decisive == {"carrier"}:
+        status = "transmitted"
+    elif decisive == {"noncarrier"}:
+        status = "not_transmitted"
+    elif not decisive and not bams["native"]:
+        # Assembly-only and reference-only runs can use the previous haplotype fallback.
+        v, r = ref_counts or (0, 0)
+        if "v" in alleles and (v > 0 or r == 0):
+            status = "transmitted"
+        elif alleles == ["r", "r"] and v == 0:
+            status = "not_transmitted"
+    return dict(reads=fraction(counts(ref, *native)), diploid_reads=fraction(diploid_counts),
+                reference_reads=fraction(ref_counts), diploid_status=diploid_status, reference_status=ref_status,
+                haplotypes="|".join(HAPLOTYPE_GT[a] for a in alleles) or ".", status=status)
 
-    OFFSPRING maps a name to its Offspring inputs; its files go to OFFSPRING_DIR/NAME. Reads are aligned to
-    REFERENCE, and the call queries to each haplotype, as jobs; their outputs are named after the inputs,
-    so a rerun reuses them only for the same inputs.
-    """
-    fields = ["chrom", "pos", "id", "ref", "alt", "offspring"]
-    fields += ["reads"] * any(o.hifi or o.hifi_ref_bam or o.ont or o.ont_ref_bam for o in offspring.values())
-    fields += ["haplotypes"] * any(o.fastas for o in offspring.values())
-    fields.append("status")
-    if not calls:
-        write_table(results_dir / "transmission.tsv", fields, [], NOTES)
-        return {name: Counter() for name in offspring}
-    sites = {c["id"]: build_call_site(fa, c) for c in calls}
-    offspring_dir.mkdir(exist_ok=True)
-    if any(o.fastas for o in offspring.values()):  # queries only for haplotypes
-        queries = {k: fetch_call_query(fa, s.locus) for k, s in sites.items()}
-        query_fasta, key = write_queries(offspring_dir, "calls", queries, "offspring-v1\n")
-    targets = {"reference": ((reference,), dict(zip(fa.references, fa.lengths)))}
-    with ExitStack() as stack:
-        jobs, checks, bams, haplotypes = [], [], {}, {}
-        for name, o in offspring.items():
-            who, folder = f"offspring {name}", offspring_dir / name
-            folder.mkdir(exist_ok=True)
-            bams[name], haplotypes[name] = [], []
-            for platform, fastq, given in (("hifi", o.hifi, o.hifi_ref_bam), ("ont", o.ont, o.ont_ref_bam)):
-                if not (fastq or given):
-                    continue
-                options = {"fastq": f"--offspring-{platform} {name}", "reference": f"--offspring-{platform}-ref-bam {name}"}
-                reads = Reads(fastq, {"reference": given}, o.ont_chemistry)
-                technology = choose_technology(who, platform, reads.chemistry, [(options["fastq"], fastq) if fastq else (options["reference"], given)])
-                read_key = f".{sign_files(fastq, reference)}" if fastq else ""
-                planned, more_jobs, more_checks = plan_bams(who, platform, technology, reads, options, folder, read_key, targets)
-                jobs += more_jobs
-                checks += more_checks
-                bams[name].append((technology, *planned["reference"]))
-            for h, source in enumerate(o.fastas or ()):
-                path, hfa = open_fasta(source, folder / f"H{h+1}", stack, f"--offspring {name} H{h+1}")
-                paf = folder / f"H{h+1}.{key[:8]}{sign_files(path)[:8]}.paf"
-                jobs.append((f"{who} H{h+1}", asm5_command(path, [query_fasta], paf, threads()), paf))
-                haplotypes[name].append((hfa, paf))
-        submit(jobs, "offspring")
-        for check in checks:
-            check_contigs(*check)
-        rows, counts = {c["id"]: [] for c in calls}, {}
-        for name in offspring:
-            opened = [(technology, open_bam(path, index, stack)) for technology, path, index in bams[name]]
-            placed = []
-            for hfa, paf in haplotypes[name]:
-                with open(paf) as f:
-                    placed.append((hfa, place_calls(f, queries)))
-            counts[name] = Counter()
-            for c, (reads, labels, status) in zip(calls, genotype_offspring(calls, sites, opened, placed)):
-                counts[name][status] += 1
-                row = dict(c, offspring=name, reads=f"{reads[0]}/{reads[0] + reads[1]}" if reads else ".",
-                           haplotypes="|".join(HAPLOTYPE_GT.get(x, ".") for x in labels) or ".", status=status)
-                rows[c["id"]].append([row[k] for k in fields])
-    write_table(results_dir / "transmission.tsv", fields, (r for c in calls for r in rows[c["id"]]), NOTES)
-    return counts
+
+def plan_offspring(name, offspring, folder, reference_target, query, key, stack):
+    folder.mkdir(exist_ok=True)
+    who = f"offspring {name}"
+    paths, haplotypes, jobs, checks, bams = [], [], [], [], []
+    targets = {"reference": reference_target}
+    for h, source in enumerate(offspring.fastas or (), 1):
+        path, fa = open_fasta(source, folder / f"H{h}", stack, f"--offspring {name} H{h}")
+        paths.append(path)
+        paf = folder / f"H{h}.{key}.{sign_files(path)}.paf"
+        jobs.append((f"{who} H{h}", asm5_command(path, [query], paf, threads()), paf))
+        haplotypes.append((fa, paf))
+    if paths and any((offspring.hifi, offspring.ont, offspring.hifi_bam, offspring.ont_bam)):
+        contigs = {}
+        for fa, _ in haplotypes:
+            if contigs.keys() & fa.references:
+                raise ValueError(f"--offspring {name}: H1 and H2 share contig names; a diploid BAM needs distinct names")
+            contigs.update(zip(fa.references, fa.lengths))
+        targets["native"] = (paths, contigs)
+    for platform in ("hifi", "ont"):
+        fastq = getattr(offspring, platform)
+        given = {"native": getattr(offspring, platform + "_bam"), "reference": getattr(offspring, platform + "_ref_bam")}
+        options = {k: f"--offspring-{platform}{suffix} {name}" for k, suffix in
+                   (("fastq", ""), ("native", "-bam"), ("reference", "-ref-bam"))}
+        files = [(options[k], f) for k, f in dict(fastq=fastq, **given).items() if f]
+        if not files:
+            continue
+        tech = choose_technology(who, platform, offspring.ont_chemistry, files)
+        for target, spec in targets.items():
+            if not (fastq or given[target]):
+                continue
+            tag = f".{sign_files(fastq, *spec[0])}" if fastq and not given[target] else ""
+            planned, more_jobs, more_checks = plan_bams(who, platform, tech, Reads(fastq, given, offspring.ont_chemistry),
+                                                        options, folder, tag, {target: spec})
+            jobs.extend(more_jobs)
+            checks.extend(more_checks)
+            bams.append((target, tech, *planned[target]))
+    return haplotypes, bams, jobs, checks
+
+
+def assess_transmission(calls, passing, offspring, fas, reference, offspring_dir, results_dir):
+    """Write one assessment for every calls.tsv row and offspring without changing the calls."""
+    fields = ["chrom", "pos", "id", "ref", "alt", "filter", "child_site", "reference_site", "offspring", "reads",
+              "diploid_reads", "reference_reads", "diploid_status", "reference_status", "haplotypes", "status"]
+    totals = {name: Counter() for name in offspring}
+    rows = defaultdict(list)
+    if calls:
+        queries, sites = candidate_sites(passing, fas)
+        offspring_dir.mkdir(exist_ok=True)
+        query, key = write_queries(offspring_dir, "candidates", queries, "child-candidate-v1\n") if any(
+            o.fastas for o in offspring.values()) else (None, None)
+        fa = fas["reference", 0]
+        ref = ((reference,), dict(zip(fa.references, fa.lengths)))
+        with ExitStack() as stack:
+            jobs, checks, plans = [], [], {}
+            for name, o in offspring.items():
+                haps, bams, new_jobs, new_checks = plan_offspring(name, o, offspring_dir / name, ref, query, key, stack)
+                jobs.extend(new_jobs)
+                checks.extend(new_checks)
+                plans[name] = haps, bams
+            submit(jobs, "offspring")
+            for check in checks:
+                check_contigs(*check)
+            for name, (haps, bams) in plans.items():
+                placed = []
+                for hfa, paf in haps:
+                    with paf.open() as handle:
+                        placed.append((hfa, place_calls(handle, queries)))
+                with ExitStack() as handles:
+                    opened = defaultdict(list)
+                    for target, tech, path, index in bams:
+                        opened[target].append((tech, open_bam(path, index, handles)))
+                    for c in calls:
+                        site = sites[c["id"]]
+                        result = genotype(site, c["id"], placed, opened)
+                        locus = site.reference
+                        ref_site = f"{locus[0]}:{locus[1]}-{locus[2]}({locus[3]})" if locus else "."
+                        row = dict(c, offspring=name, reference_site=ref_site, **result)
+                        rows[c["id"]].append([row[k] for k in fields])
+                        totals[name][result["status"]] += 1
+    write_table(results_dir / "transmission.tsv", fields, (row for c in calls for row in rows[c["id"]]), NOTES)
+    return totals

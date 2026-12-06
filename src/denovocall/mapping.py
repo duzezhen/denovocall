@@ -1,8 +1,3 @@
-"""Index FASTAs, plan the read alignments on own H1+H2 and the reference, and build the minimap2 and samtools commands.
-
-A platform (hifi or ont, as on the command line) gives each person's reads one technology: hifi, or the ONT
-chemistry r9 or r10, which picks the minimap2 preset and keys the BAMs.
-"""
 from collections import Counter, namedtuple
 import gzip
 import hashlib
@@ -24,7 +19,7 @@ from .submit import threads
 PLATFORMS = {"hifi": "HiFi", "ont": "ONT"}  # read platforms, as named in the log
 PRESETS = {"hifi": "map-hifi", "r9": "map-ont", "r10": "lr:hq"}  # minimap2 preset of each technology
 READ_STEMS = {"hifi": "reads", "r9": "ont-r9", "r10": "ont-r10"}  # BAMs made here: STEM.TARGET[.KEY].bam
-TARGETS = {"native": "H1+H2", "reference": "reference"}
+TARGETS = {"native": "diploid", "reference": "reference"}
 ONT_SAMPLE, R10_MIN_QUALITY = 2000, 17  # reads sampled; median read quality from which ONT counts as R10
 UNMAPPED, SECONDARY, DUPLICATE, SUPPLEMENTARY = 0x4, 0x100, 0x400, 0x800  # SAM flags
 
@@ -33,8 +28,6 @@ Reads = namedtuple("Reads", "fastq bam chemistry")  # bam: {target: given BAM or
 
 
 def set_tools(paths):
-    """Use the programs of PATHS ({name: path, or None for the one in PATH}) by their absolute paths, so that
-    jobs run them on any node; fail if one is not executable."""
     for name, path in paths.items():
         found = shutil.which(path or name)
         if not found:
@@ -43,11 +36,6 @@ def set_tools(paths):
 
 
 def open_fasta(source, prefix, stack, option):
-    """Link SOURCE, given by OPTION, to PREFIX.fa (or .fa.gz) and return (path, FastaFile).
-
-    An up-to-date .fai next to a plain SOURCE is reused; otherwise the index is built next to the
-    link, so input directories may be read-only. Plain gzip is expanded to PREFIX.fa once.
-    """
     source = Path(source).resolve()
     with source.open("rb") as f:
         header = f.read(16)
@@ -77,7 +65,6 @@ def open_fasta(source, prefix, stack, option):
 
 
 def is_bam(path):
-    """True if PATH is a BAM or CRAM (by its content), not a FASTQ."""
     with open(path, "rb") as f:
         if f.read(4) == b"CRAM":
             return True
@@ -89,11 +76,6 @@ def is_bam(path):
 
 
 def detect_ont_chemistry(path):
-    """Return ("r9" or "r10", the evidence) for ONT reads in a FASTQ or BAM, or None without base qualities.
-
-    The basecall model named in the BAM header or the FASTQ read headers decides; otherwise the
-    median read quality (the Phred value of a read's mean base error) of the first ONT_SAMPLE reads.
-    """
     model = re.compile(r"dna_(r9|r10)\.[0-9.]+")
     if is_bam(path):
         with pysam.AlignmentFile(str(path), check_sq=False) as f:
@@ -118,13 +100,10 @@ def detect_ont_chemistry(path):
 
 
 def read_quality(quals):
-    """Return the Phred value of the mean base error of a read with base qualities QUALS."""
     return -10 * math.log10(sum(n * 10 ** (-q / 10) for q, n in Counter(quals).items()) / len(quals))
 
 
 def choose_technology(who, platform, chemistry, files):
-    """Return the technology of WHO's reads on PLATFORM: hifi, or for ont the CHEMISTRY set by a :r9 or :r10
-    suffix, else the one detected from the first of the (option, path) FILES of the reads, which is logged."""
     if platform == "hifi":
         return "hifi"
     option, path = files[0]
@@ -139,11 +118,6 @@ def choose_technology(who, platform, chemistry, files):
 
 
 def alignment_command(path, reference, technology, source, threads, haplotypes=()):
-    """Return the shell command mapping the reads of SOURCE (a FASTQ, or the primary reads of a BAM)
-    with the preset of TECHNOLOGY to REFERENCE into the sorted BAM PATH.tmp, indexed as PATH.csi.
-
-    With HAPLOTYPES, REFERENCE is first written as their concatenation and removed afterwards.
-    """
     fastq = None if is_bam(source) else source
     samtools, io_threads = TOOLS["samtools"], str(min(4, threads))
     reads = [] if fastq else [[samtools, "fastq", "-n", "-F", f"0x{SECONDARY | DUPLICATE | SUPPLEMENTARY:X}", str(source)]]
@@ -158,18 +132,14 @@ def alignment_command(path, reference, technology, source, threads, haplotypes=(
 
 
 def index_command(bam, index, threads):
-    """Return the shell command writing a CSI index of BAM to INDEX.tmp."""
     return shlex.join([TOOLS["samtools"], "index", "-c", "-@", str(min(4, threads)), "-o", f"{index}.tmp", str(bam)])
 
 
 def asm5_command(target, queries, paf, threads, *flags):
-    """Return the shell command aligning the sequences of the FASTAs QUERIES to TARGET (asm5, with cs tags and up to
-    20 secondary hits) into PAF.tmp; FLAGS are added to the minimap2 options."""
     return shlex.join([TOOLS["minimap2"], "-cx", "asm5", "--cs", "-N20", *flags, "-v1", "-t", str(threads), "-o", f"{paf}.tmp", str(target), *map(str, queries)])
 
 
 def sign_files(*paths):
-    """Return a short hash of the files' locations, sizes and modification times (a cache key)."""
     digest = hashlib.sha256()
     for path in map(Path, paths):
         stat = path.resolve().stat()
@@ -178,7 +148,6 @@ def sign_files(*paths):
 
 
 def has_index(path):
-    """True if htslib finds an index next to the BAM PATH."""
     try:
         pysam.AlignmentFile(str(path), require_index=True).close()
         return True
@@ -187,34 +156,33 @@ def has_index(path):
 
 
 def read_contigs(path):
-    """Return {contig: length} of the BAM PATH; an unaligned BAM has none."""
     with pysam.AlignmentFile(str(path), check_sq=False) as bam:
         return dict(zip(bam.references, bam.lengths))
 
 
 def check_contigs(path, expected, error):
-    """Raise ValueError(ERROR) unless the contigs of the BAM PATH are EXPECTED ({name: length})."""
     if read_contigs(path) != expected:
         raise ValueError(error)
 
 
-def plan_bams(who, platform, technology, reads, options, folder, tag, targets):
-    """Plan the BAMs of WHO's READS on PLATFORM (TECHNOLOGY from choose_technology) on each target of TARGETS,
-    {target: (FASTAs, contigs)} with the FASTAs of the reference, or H1 and H2; return ({target: (BAM, index or None)},
-    jobs, checks). OPTIONS names the options of the Reads fields (fastq) and targets.
+def bam_output_path(folder, technology, target, suffix):
+    stem = READ_STEMS[technology]
+    path = folder / f"{stem}.{TARGETS[target]}{suffix}"
+    if target == "native" and not path.exists():
+        legacy = folder / f"{stem}.H1+H2{suffix}"
+        if legacy.is_file():
+            return legacy
+    return path
 
-    A BAM given by OPTIONS[target], or made before as FOLDER/STEM.TARGET{TAG}.bam, is checked now, before hours of
-    alignment, and indexed if needed: one made here next to it, a given one as FOLDER/STEM.TARGET.given.HASH.csi.
-    A missing BAM is aligned from the FASTQ, else from the reads of the other given BAM; CHECKS are the
-    check_contigs calls to make once its job has run.
-    """
+
+def plan_bams(who, platform, technology, reads, options, folder, tag, targets):
     bams, jobs, checks = {}, [], []
     for target, (fastas, expected) in targets.items():
         given = reads.bam.get(target)
-        stem = folder / f"{READ_STEMS[technology]}.{TARGETS[target]}"
-        path, index = Path(given or f"{stem}{tag}.bam"), None
-        place = f"own {TARGETS[target]}" if target == "native" else f"the {TARGETS[target]}"
-        name = f"{who} {TARGETS[target]}" if target == "native" else place  # what its contigs must be
+        path = Path(given) if given else bam_output_path(folder, technology, target, f"{tag}.bam")
+        index = None
+        place = "own diploid genome" if target == "native" else "the reference"
+        name = f"{who}'s diploid genome" if target == "native" else place  # what its contigs must be
         if not path.exists():  # indexed by the job
             folder.mkdir(parents=True, exist_ok=True)
             reference, haplotypes = (path.with_suffix(".fa"), fastas) if target == "native" else (fastas[0], ())
@@ -229,11 +197,11 @@ def plan_bams(who, platform, technology, reads, options, folder, tag, targets):
                 if not contigs:
                     raise ValueError(f"{options[target]} {path} has no alignments; give unaligned reads to {options['fastq']}")
                 remedy = (f"a BAM on the reference goes to {options['reference']}" if target == "native" else
-                          f"a BAM on own H1+H2 goes to {options['native']}" if "native" in options else
+                          f"a BAM aligned to the individual's diploid genome goes to {options['native']}" if "native" in options else
                           "it must be aligned to the --reference FASTA")
                 raise ValueError(f"{options[target]} {path}: contigs differ from {name}; {remedy}")
             if not has_index(path):
-                index = Path(f"{stem}.given.{sign_files(path)}.csi") if given else Path(f"{path}.csi")
+                index = bam_output_path(folder, technology, target, f".given.{sign_files(path)}.csi") if given else Path(f"{path}.csi")
                 folder.mkdir(parents=True, exist_ok=True)
                 jobs.append((f"{who} index of {path.name}", index_command(path, index, threads()), index))
         bams[target] = (path, index)

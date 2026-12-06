@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.1-r2 (README updates and Bioconda packaging) (2026-12-06)
+
+- Check PASS and filtered candidates in offspring using reads on their diploid assemblies and the reference. Both views appear in the HTML report and `transmission.tsv`.
+- Simplified the README with Conda installation instructions and a trio example using an HPRC panel.
+- Changed the version shortcut from `-V` to `-v`. `--version` is also available.
+
 ## v0.1-r1 (first public release) (2026-11-24)
 
 ### Added
