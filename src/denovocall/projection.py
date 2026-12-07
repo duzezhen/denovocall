@@ -45,12 +45,17 @@ def read_cs(fields):
     return next(t[5:] for t in fields[12:] if t.startswith("cs:Z:")).rstrip()
 
 
-def map_windows(vcf_paths, fas, names, targets, db_path):
+def map_windows(vcf_paths, fas, names, targets, db_path, cache, signature):
     """Align every bubble window to each assembly and the reference (one job per target); store the hits in DB_PATH."""
+    pafs = [db_path.with_name("reference.paf" if role == "reference" else f"{role}.H{h+1}.paf")
+            for role, h in targets]
+    cache.bind("01-windows", signature, [db_path, *pafs])
     if db_path.exists():
         log_item(f"Reusing {db_path}")
         return
     queries = [db_path.with_name(f"windows.H{h+1}.fa") for h in (0, 1)]
+    tmp = Path(f"{db_path}.tmp")
+    cache.check_writes([tmp, *queries, *pafs])
     windows = {}
     with queries[0].open("w") as q1, queries[1].open("w") as q2:
         for b in read_bubbles(vcf_paths, names):
@@ -59,15 +64,12 @@ def map_windows(vcf_paths, fas, names, targets, db_path):
                 windows[key] = len(windows)
                 (q1, q2)[b.hap].write(f">w{windows[key]}\n{fas['child', b.hap].fetch(b.contig, *key[2:])}\n")
     log_items([("Windows around the child's VCF records", len(windows))])
-    pafs, jobs = [], []
-    for (role, h), target in targets.items():
+    jobs = []
+    for ((role, h), target), paf in zip(targets.items(), pafs):
         label = "the reference" if role == "reference" else f"{role} H{h+1}"
-        paf = db_path.with_name("reference.paf" if role == "reference" else f"{role}.H{h+1}.paf")
         others = [q for qh, q in enumerate(queries) if (role, h) != ("child", qh)]  # a haplotype skips its own
         jobs.append((label, asm5_command(target, others, paf, threads(), "-I8G"), paf))
-        pafs.append(paf)
     submit(jobs, "windows")
-    tmp = Path(f"{db_path}.tmp")
     tmp.unlink(missing_ok=True)
     db = sqlite3.connect(tmp)
     db.execute("CREATE TABLE windows(h INTEGER, ct TEXT, lo INTEGER, hi INTEGER, id INTEGER, PRIMARY KEY(h,ct,lo,hi))")

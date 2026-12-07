@@ -17,6 +17,7 @@ import subprocess
 import time
 import uuid
 
+from .cache import active_cache
 from .logger import format_time, log_command, log_item, log_progress
 
 CONFIG = dict(threads=1, parallel=1, run=("local", ""), sample="denovocall")  # set by configure()
@@ -68,15 +69,17 @@ def start_worker(script, log, system, opts, threads, name):
     """Start the worker SCRIPT here or as one scheduler job; its own messages go to LOG. The scheduler gets a
     one-line script that runs SCRIPT, as schedulers limit the size of a job script."""
     log.unlink(missing_ok=True)
+    cache = active_cache.get()
+    command = [*(cache.worker_command if cache else ("bash",)), str(script.resolve())]
     if system == "local":
         with log.open("w") as f:
-            return subprocess.Popen(["bash", str(script)], stdout=f, stderr=f, start_new_session=True)
+            return subprocess.Popen(command, stdout=f, stderr=f, start_new_session=True)
     base, cpus, job_name, _ = SCHEDULERS[system]
     argv = shlex.split(base.format(log=shlex.quote(str(log))))
     argv += shlex.split(cpus.format(threads=threads)) + shlex.split(opts.replace("{threads}", str(threads)))
     argv += shlex.split(job_name.format(name=name))  # last, so OPTS cannot rename it
-    p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, start_new_session=True, text=True)
-    p.stdin.write(f"#!/bin/bash\nexec bash {shlex.quote(str(script.resolve()))}\n")
+    p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True, start_new_session=True)
+    p.stdin.write(f"#!/bin/bash\nexec {shlex.join(command)}\n")
     p.stdin.close()
     return p
 
@@ -129,6 +132,10 @@ def submit(jobs, step):
     stop = todo[0][2].parent / f"{name}.stop"
     scripts = [stop.with_name(f"{name}.{k+1}.sh") for k in range(len(groups))]
     logs = [s.with_suffix(".log") for s in scripts]
+    cache = active_cache.get()
+    if cache:
+        cache.check_writes([stop, *scripts, *logs, *(Path(f"{out}{suffix}") for _, _, out in todo
+                                                     for suffix in ("", ".tmp", ".log"))])
     for script, group in zip(scripts, groups):
         write_worker(script, group, stop)
     for _, _, out in todo:

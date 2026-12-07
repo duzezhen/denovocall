@@ -2,12 +2,13 @@
 from collections import Counter, defaultdict, namedtuple
 from contextlib import ExitStack
 
+from .cache import file_stamp
 from .evidence import (MIN_LOG_BF, READ_PAD, SKIP_FLAGS, build_contexts, classify_sequence, fetch_context,
                        fetch_segment, list_unclear_technologies, log_bf, parse_variant)
-from .mapping import Reads, asm5_command, check_contigs, choose_technology, open_bam, open_fasta, plan_bams, sign_files
+from .mapping import TOOLS, Reads, asm5_command, choose_technology, open_bam, open_fasta, plan_bams, submit_alignments
 from .population import PANEL_FLANK, SPAN, write_queries
 from .projection import MIN_MAPQ, lift_interval, passes_paf_filters, read_cs, read_hit, revcomp
-from .submit import submit, threads
+from .submit import threads
 from .tsv import write_table
 
 CARRIER_DEPTH, CARRIER_READS, CARRIER_FRACTION = 5, 3, .2
@@ -191,15 +192,18 @@ def genotype(site, key, haplotypes, bams):
                 haplotypes="|".join(HAPLOTYPE_GT[a] for a in alleles) or ".", status=status)
 
 
-def plan_offspring(name, offspring, folder, reference_target, query, key, stack):
+def plan_offspring(name, offspring, folder, reference_target, query, key, stack, cache):
     folder.mkdir(exist_ok=True)
     who = f"offspring {name}"
     paths, haplotypes, jobs, checks, bams = [], [], [], [], []
     targets = {"reference": reference_target}
     for h, source in enumerate(offspring.fastas or (), 1):
-        path, fa = open_fasta(source, folder / f"H{h}", stack, f"--offspring {name} H{h}")
+        path, fa = open_fasta(source, folder / f"H{h}", stack, f"--offspring {name} H{h}", cache)
         paths.append(path)
-        paf = folder / f"H{h}.{key}.{sign_files(path)}.paf"
+        paf = folder / f"H{h}.paf"
+        entry = f"05-offspring/{name}/{paf.name}"
+        inputs = {"queries": key, "fasta": file_stamp(source), "minimap2": file_stamp(TOOLS["minimap2"])}
+        cache.bind(entry, inputs, [paf])
         jobs.append((f"{who} H{h}", asm5_command(path, [query], paf, threads()), paf))
         haplotypes.append((fa, paf))
     if paths and any((offspring.hifi, offspring.ont, offspring.hifi_bam, offspring.ont_bam)):
@@ -221,16 +225,15 @@ def plan_offspring(name, offspring, folder, reference_target, query, key, stack)
         for target, spec in targets.items():
             if not (fastq or given[target]):
                 continue
-            tag = f".{sign_files(fastq, *spec[0])}" if fastq and not given[target] else ""
             planned, more_jobs, more_checks = plan_bams(who, platform, tech, Reads(fastq, given, offspring.ont_chemistry),
-                                                        options, folder, tag, {target: spec})
+                                                        options, folder, {target: spec}, cache)
             jobs.extend(more_jobs)
             checks.extend(more_checks)
             bams.append((target, tech, *planned[target]))
     return haplotypes, bams, jobs, checks
 
 
-def assess_transmission(calls, passing, offspring, fas, reference, offspring_dir, results_dir):
+def assess_transmission(calls, passing, offspring, fas, reference, offspring_dir, results_dir, cache):
     """Write one assessment for every calls.tsv row and offspring without changing the calls."""
     fields = ["chrom", "pos", "id", "ref", "alt", "filter", "child_site", "reference_site", "offspring", "reads",
               "diploid_reads", "reference_reads", "diploid_status", "reference_status", "haplotypes", "status"]
@@ -239,20 +242,18 @@ def assess_transmission(calls, passing, offspring, fas, reference, offspring_dir
     if calls:
         queries, sites = candidate_sites(passing, fas)
         offspring_dir.mkdir(exist_ok=True)
-        query, key = write_queries(offspring_dir, "candidates", queries, "child-candidate-v1\n") if any(
-            o.fastas for o in offspring.values()) else (None, None)
+        query = offspring_dir / "candidates.fa"
+        key = write_queries(query, queries, "child-candidate-v1\n", cache) if any(o.fastas for o in offspring.values()) else None
         fa = fas["reference", 0]
         ref = ((reference,), dict(zip(fa.references, fa.lengths)))
         with ExitStack() as stack:
             jobs, checks, plans = [], [], {}
             for name, o in offspring.items():
-                haps, bams, new_jobs, new_checks = plan_offspring(name, o, offspring_dir / name, ref, query, key, stack)
+                haps, bams, new_jobs, new_checks = plan_offspring(name, o, offspring_dir / name, ref, query, key, stack, cache)
                 jobs.extend(new_jobs)
                 checks.extend(new_checks)
                 plans[name] = haps, bams
-            submit(jobs, "offspring")
-            for check in checks:
-                check_contigs(*check)
+            submit_alignments(jobs, "offspring", checks, cache)
             for name, (haps, bams) in plans.items():
                 placed = []
                 for hfa, paf in haps:

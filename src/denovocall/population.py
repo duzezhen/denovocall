@@ -5,8 +5,9 @@ from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
 
+from .cache import file_stamp
 from .logger import log_item
-from .mapping import asm5_command, sign_files
+from .mapping import TOOLS, asm5_command
 from .projection import MIN_IDENTITY, MIN_MAPQ, passes_paf_filters, read_cs
 from .submit import submit, threads
 from .tsv import write_table
@@ -44,21 +45,22 @@ def read_panel(paths):
     return targets
 
 
-def write_queries(folder, prefix, queries, salt):
-    """Write QUERIES ({name: (seq, start, end)}, in that order) to FOLDER/PREFIX.KEY.fa unless it exists;
-    return the path and KEY, 16 hex digits of a digest of SALT and the queries that names what is computed
-    from them."""
+def write_queries(path, queries, salt, cache=None):
+    """Write the query FASTA and return the signature used by its alignments."""
     digest = hashlib.sha256(salt.encode())
     for name, (seq, start, end) in queries.items():
         digest.update(f"{name}\t{start}\t{end}\t{seq}\n".encode())
     key = digest.hexdigest()[:16]
-    path = folder / f"{prefix}.{key}.fa"
+    if cache is not None:
+        cache.bind(path.relative_to(cache.out), {"queries": key}, [path])
     if not path.exists():
         tmp = Path(f"{path}.tmp")
+        if cache is not None:
+            cache.check_writes([tmp, path])
         with tmp.open("w") as f:
             f.writelines(f">{name}\n{seq}\n" for name, (seq, _, _) in queries.items())
         tmp.replace(path)
-    return path, key
+    return key
 
 
 def find_panel_matches(paf, contexts):
@@ -92,23 +94,48 @@ def find_panel_matches(paf, contexts):
     return spanning, shared
 
 
-def screen_panel(candidates, contexts, targets, panel_dir):
-    """Return {id: [panel haplotypes sharing the candidate allele, panel haplotypes spanning it]}.
+def panel_names(targets, cache):
+    """Keep each FASTA's table name when other panel members are added or removed."""
+    names = dict(cache.entries.get("04-panel/names", {}))
+    used = set(names.values())
+    for target in targets:
+        if str(target) in names:
+            continue
+        stem = re.sub(r"[.](fa|fasta|fna)([.]gz)?$", "", target.name) or "panel"
+        name, number = stem, 1
+        while name in used:
+            number += 1
+            name = f"{stem}.{number}"
+        names[str(target)] = name
+        used.add(name)
+    cache.note("04-panel/names", names)
+    return names
 
-    Each haplotype is one job. Its result is cached in PANEL_DIR as NAME.KEY.tsv, NAME being the
-    FASTA name without its suffix and KEY a digest of the queries and of sign_files of the FASTA.
-    """
+
+def screen_panel(candidates, contexts, targets, panel_dir, cache):
+    """Return the number of sharing and spanning panel haplotypes per candidate."""
     counts = {c["id"]: [0, 0] for c in candidates}
+    if not counts:
+        return counts
     panel_dir.mkdir(parents=True, exist_ok=True)
+    mapper = file_stamp(TOOLS["minimap2"])
     with TemporaryDirectory(dir=panel_dir) as work:
-        queries, key = write_queries(Path(work), "queries", {k: contexts[k] for k in sorted(counts)}, CACHE_KEY)
-        tables, jobs = [], []
-        for target in targets if counts else ():
-            name = re.sub(r"[.](fa|fasta|fna)([.]gz)?$", "", target.name)
-            tsv = panel_dir / f"{name}.{hashlib.sha256((key + sign_files(target)).encode()).hexdigest()[:8]}.tsv"
-            tables.append(tsv)
+        queries = Path(work) / "queries.fa"
+        key = write_queries(queries, {k: contexts[k] for k in sorted(counts)}, CACHE_KEY)
+        tables = []
+        with cache.batch():
+            names = panel_names(targets, cache)
+            for target in targets:
+                tsv = panel_dir / f"{names[str(target)]}.tsv"
+                entry = f"04-panel/{tsv.name}"
+                inputs = {"queries": key, "fasta": file_stamp(target), "minimap2": mapper}
+                cache.bind(entry, inputs, [tsv, tsv.with_suffix(".paf")])
+                tables.append(tsv)
+        jobs = []
+        for target, tsv in zip(targets, tables):
             if not tsv.is_file():
-                jobs.append((target.name, asm5_command(target, [queries], tsv.with_suffix(".paf"), threads()), tsv.with_suffix(".paf")))
+                paf = tsv.with_suffix(".paf")
+                jobs.append((target.name, asm5_command(target, [queries], paf, threads()), paf))
         if len(jobs) < len(tables):
             log_item(f"Panel haplotypes reused from a previous run: {len(tables) - len(jobs)}")
         submit(jobs, "panel")
@@ -116,8 +143,9 @@ def screen_panel(candidates, contexts, targets, panel_dir):
         if not tsv.is_file():
             with tsv.with_suffix(".paf").open() as paf:
                 spanning, shared = find_panel_matches(paf, contexts)
+            cache.check_writes([tsv, Path(f"{tsv}.tmp")])
             write_table(tsv, ("id", "sharing"), ((cid, int(cid in shared)) for cid in sorted(spanning)))
-            tsv.with_suffix(".paf").unlink()
+            cache.remove([tsv.with_suffix(".paf")])
         with tsv.open() as handle:
             for row in csv.DictReader(handle, delimiter="\t"):
                 counts[row["id"]][1] += 1

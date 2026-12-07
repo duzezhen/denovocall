@@ -37,6 +37,7 @@ requirements:
 test:
   source_files:
     - .github/bioconda/test_trio.sh
+    - .github/bioconda/check_workers.py
   requires:
     - python {{ python_min }}.*
   imports:
