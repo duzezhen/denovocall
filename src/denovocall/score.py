@@ -55,12 +55,13 @@ def score_candidates(variants, skipped, fasta_paths, bams, db, evidence):
     merge_evidence(scored, evidence, fields)
 
 
-def remove_scoring_files(folder):
-    """Remove the chunks, job inputs and worker files that score_candidates leaves in FOLDER next to evidence.tsv,
-    also those of a run interrupted after evidence.tsv was written."""
-    ours = re.compile(r"candidates\.\d+\.tsv(\.tmp)?|evidence\.\d+\.tsv(\.tmp|\.log)?|inputs\.json(\.tmp)?")
-    for f in [*(f for f in folder.iterdir() if ours.fullmatch(f.name)), *find_batch_files(folder, "evidence")]:
-        f.unlink()
+def scoring_files(folder):
+    """Yield the intermediate chunk, job input and worker files of this scoring stage."""
+    if not folder.is_dir():
+        return
+    ours = re.compile(r"candidates\.\d+\.tsv(\.tmp)?|evidence\.\d+\.tsv(\.tmp(\.tmp)?|\.log)?|inputs\.json(\.tmp)?")
+    yield from (f for f in folder.iterdir() if ours.fullmatch(f.name))
+    yield from find_batch_files(folder, "evidence")
 
 
 def write_chunks(variants, folder):

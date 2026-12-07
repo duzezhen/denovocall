@@ -72,15 +72,25 @@ denovocall-report trio
 test -s trio/06-results/report.html
 
 # Reuse trio evidence, filter the allele with a panel, then validate it on both offspring targets.
-offspring=(--offspring offspring offspring.1.fa offspring.2.fa)
+file_state() {
+    python -c 'import os, sys; print([(s.st_ino, s.st_mtime_ns) for s in map(os.stat, sys.argv[1:])])' "$@"
+}
+folder=trio/05-offspring/offspring
+mkdir -p "$folder"
+cp offspring.1.fa "$folder/hifi.diploid.fa"
+offspring=(--offspring offspring "$folder/hifi.diploid.fa" offspring.2.fa)
 denovocall "${trio[@]}" --panel child.1.fa "${offspring[@]}" --offspring-hifi offspring offspring.fq
-native=(trio/05-offspring/offspring/reads.diploid.*.bam)
-ref=(trio/05-offspring/offspring/reads.reference.*.bam)
-test -s "${native[0]}"
-test -s "${ref[0]}"
+cmp offspring.1.fa "$folder/hifi.diploid.fa"
+native=$folder/hifi.diploid.bam
+ref=$folder/hifi.reference.bam
+test -s "$native"
+test -s "$ref"
 cp trio/06-results/transmission.tsv raw.tsv
-denovocall "${trio[@]}" --panel child.1.fa "${offspring[@]}" \
-    --offspring-hifi-bam offspring "${native[0]}" --offspring-hifi-ref-bam offspring "${ref[0]}"
+explicit=(--offspring-hifi-bam offspring "$native" --offspring-hifi-ref-bam offspring "$ref")
+bams_before=$(file_state "$native" "$ref")
+denovocall "${trio[@]}" --panel child.1.fa "${offspring[@]}" "${explicit[@]}"
+denovocall "${trio[@]}" --panel child.1.fa "${offspring[@]}" --offspring-hifi offspring offspring.fq
+test "$(file_state "$native" "$ref")" = "$bams_before"
 cmp raw.tsv trio/06-results/transmission.tsv
 python - <<'PYTHON'
 from pathlib import Path
@@ -93,6 +103,12 @@ assert row["reads"] == row["reference_reads"] == row["diploid_reads"] == "6/12",
 assert row["reference_status"] == row["diploid_status"] == "carrier", row
 assert f'id="{row["id"]}"' in (folder / "report.html").read_text()
 PYTHON
+
+cp trio/02-reads/father/hifi.reference.bam "$ref"
+cp trio/02-reads/father/hifi.reference.bam.csi "$ref.csi"
+denovocall "${trio[@]}" --panel child.1.fa "${offspring[@]}" "${explicit[@]}"
+denovocall "${trio[@]}" --panel child.1.fa "${offspring[@]}" --offspring-hifi offspring offspring.fq
+cmp raw.tsv trio/06-results/transmission.tsv
 
 # Separate assemblies may use the same contig names when no diploid BAM is needed.
 sed '1s/^>.*/>offspring1/' offspring.2.fa > shared.2.fa
@@ -123,7 +139,7 @@ Path("divergent.fa").write_text(">child1\n" + "".join(sequence) + "\n")
 row = dict(id="site", h="0", ct="child1", pos="2000", alt="T", others="A",
            bubble_pos="2000", offset="0", bubble_ref="T", bubble_alt="T",
            chrom="chr1", start="2000", end="2001", strand="+")
-bam, = Path("trio/05-offspring/offspring").glob("reads.reference.*.bam")
+bam = Path("trio/05-offspring/offspring/hifi.reference.bam")
 with pysam.FastaFile("divergent.fa") as child, pysam.FastaFile("reference.fa") as ref, pysam.AlignmentFile(bam) as reads:
     for strand, allele in (("+", "A"), ("-", "T")):
         placed = lift_reference_alleles(dict(row, strand=strand, alt=allele), ref)
@@ -151,3 +167,65 @@ with pysam.FastaFile("divergent.fa") as child, pysam.FastaFile("reference.fa") a
         match, = read_table(Path("truth.tsv"))[2]
         assert (match["id"], match["filter"]) == (expected["id"], expected["filter"]), match
 PYTHON
+
+# Filtering can reuse read counts. Changing the reads must replace those counts.
+evidence=trio/03-evidence/evidence.tsv
+mtime=$(python -c 'import os, sys; print(os.stat(sys.argv[1]).st_mtime_ns)' "$evidence")
+denovocall "${trio[@]}" --child-min 7
+python - "$evidence" "$mtime" <<'PY'
+import os
+import sys
+from denovocall.tsv import read_table
+
+assert os.stat(sys.argv[1]).st_mtime_ns == int(sys.argv[2])
+assert not read_table("trio/06-results/calls.tsv")[2]
+PY
+panel_list=trio/03-evidence/inputs.json
+echo '../../child.1.fa' > "$panel_list"
+denovocall "${trio[@]}" --panel "$panel_list"
+test "$(cat "$panel_list")" = '../../child.1.fa'
+
+python - <<'PY'
+import os
+from pathlib import Path
+
+path = Path("child.fq")
+old = path.stat()
+lines = path.read_text().splitlines()
+for i in range(1, len(lines), 4):
+    lines[i] = lines[i][:2000] + "A" + lines[i][2001:]
+replacement = Path("replacement.fq")
+replacement.write_text("\n".join(lines) + "\n")
+assert replacement.stat().st_size == old.st_size and path.read_bytes() != replacement.read_bytes()
+os.utime(replacement, ns=(old.st_atime_ns, old.st_mtime_ns))
+replacement.replace(path)
+PY
+if ! denovocall "${trio[@]}" --panel "$panel_list" >conflict.log 2>&1; then
+    grep -F "$panel_list" conflict.log
+fi
+test "$(cat "$panel_list")" = '../../child.1.fa'
+mv "$panel_list" preserved-panel.txt
+denovocall "${trio[@]}"
+denovocall "${trio[@]}" --out fresh-reads
+cmp "$evidence" fresh-reads/03-evidence/evidence.tsv
+python - <<'PY'
+from denovocall.tsv import read_table
+
+candidate, = read_table("trio/03-evidence/evidence.tsv")[2]
+assert int(candidate["child_v"]) == 0
+assert not read_table("trio/06-results/calls.tsv")[2]
+PY
+
+bams_before=$(file_state trio/02-reads/*/*.bam)
+sed -n '/^#/p' h1.vcf > empty.vcf
+mv empty.vcf h1.vcf
+denovocall "${trio[@]}"
+test "$(file_state trio/02-reads/*/*.bam)" = "$bams_before"
+python - <<'PY'
+import sqlite3
+from denovocall.tsv import read_table
+
+with sqlite3.connect("trio/01-windows/placements.sqlite") as db:
+    assert db.execute("SELECT count(*) FROM windows").fetchone() == (0,)
+assert not read_table("trio/03-evidence/evidence.tsv")[2]
+PY

@@ -13,16 +13,17 @@ import time
 
 import pysam
 
+from .cache import file_stamp, open_cache
 from .candidates import ROLES, extract_variants
 from .evidence import (DEFAULTS, STATUS_NOTES, STATUSES, fetch_context, filter_evidence, list_evidence_fields, parse_variant)
 from .logger import log, log_end, log_item, log_items, log_step
-from .mapping import PLATFORMS, TOOLS, Reads, check_contigs, choose_technology, open_fasta, plan_bams, set_tools
+from .mapping import PLATFORMS, TOOLS, Reads, choose_technology, open_fasta, plan_bams, set_tools, submit_alignments
 from .population import PANEL_FLANK, read_panel, screen_panel
 from .program import DATE, DESCRIPTION, NAME, NOTE, VERSION
 from .projection import event_key, lift_reference_alleles, map_windows
 from .report import write_report
-from .score import remove_scoring_files, score_candidates
-from .submit import SCHEDULERS, configure, submit
+from .score import scoring_files, score_candidates
+from .submit import SCHEDULERS, configure
 from .transmission import Offspring, assess_transmission
 from .truth import match_truth
 from .tsv import write_table
@@ -149,6 +150,7 @@ def build_parser(advanced=False):
 def parse_args():
     p = build_parser()
     a = p.parse_args()
+    a.out = a.out.resolve()
     if min(a.threads, a.jobs, a.child_min, a.parent_min) < 1 or not 0 <= a.vaf <= 1:
         p.error("-t, -j, --child-min and --parent-min must be >= 1 and --vaf in [0, 1]")
     a.names = {r: getattr(a, r)[0] for r in ROLES}
@@ -157,12 +159,13 @@ def parse_args():
         p.error("the three sample names must differ")
     a.reads = collect_reads(a, p)
     a.offspring = collect_offspring(a, p)
-    check_output(a, p)
-    for option, path in list_inputs(a):
+    inputs = list_inputs(a)
+    for option, path in inputs:
         if not Path(path).is_file():
             p.error(f"{option}: no such file: {path}")
     try:
         a.panel = read_panel(a.panel) if a.panel else None
+        a.input_paths = [path for _, path in inputs] + (a.panel or [])
         configure(a.threads, a.jobs, a.run, a.names["child"])
         set_tools({tool: getattr(a, tool) for tool in TOOLS})
     except (ValueError, OSError) as e:
@@ -239,21 +242,6 @@ def collect_offspring(a, p):
     return offspring
 
 
-def check_output(a, p):
-    """Stop if OUT/03-evidence/evidence.tsv, reused as it is, has other columns than the given reads make."""
-    evidence = a.out / "03-evidence/evidence.tsv"
-    if evidence.exists():
-        with evidence.open() as f:
-            header = f.readline().rstrip("\n").split("\t")
-        ont = [r for r in ROLES if "ont" in a.reads[r]]
-        scored = [r for r in ROLES if f"{r}_ont_v" in header]
-        if scored != ont:
-            how = f"with the ONT reads of {', '.join(scored)}" if scored else "without ONT reads"
-            p.error(f"{evidence} was scored {how}, unlike the reads given now; use a new --out for other reads")
-        if header != list_evidence_fields(ont):
-            p.error(f"{evidence} was made by another version; delete it to score the same inputs again")
-
-
 def list_inputs(a):
     """Return the (option, path) of every input file given."""
     files = [("--reference", a.reference), *(("--vcf", v) for v in a.vcf), ("--truth", a.truth)]
@@ -266,19 +254,19 @@ def list_inputs(a):
     return [(option, path) for option, path in files if path]
 
 
-def open_assemblies(assemblies, reference, inputs, stack):
+def open_assemblies(assemblies, reference, inputs, stack, cache):
     """Return {(role, h): FastaFile} and their local paths, INPUTS/ROLE/H1.fa and H2.fa;
     The reference is ("reference", 0) at INPUTS/reference.fa."""
     fas, paths = {}, {}
     for r in ROLES:
         (inputs / r).mkdir(parents=True, exist_ok=True)
         for h in (0, 1):
-            paths[r, h], fas[r, h] = open_fasta(assemblies[r][h], inputs / r / f"H{h+1}", stack, f"--{r} H{h+1}")
-    paths["reference", 0], fas["reference", 0] = open_fasta(reference, inputs / "reference", stack, "--reference")
+            paths[r, h], fas[r, h] = open_fasta(assemblies[r][h], inputs / r / f"H{h+1}", stack, f"--{r} H{h+1}", cache)
+    paths["reference", 0], fas["reference", 0] = open_fasta(reference, inputs / "reference", stack, "--reference", cache)
     return fas, paths
 
 
-def prepare_bams(reads, names, fas, paths, folder):
+def prepare_bams(reads, names, fas, paths, folder, cache):
     reference = ((paths["reference", 0],), dict(zip(fas["reference", 0].references, fas["reference", 0].lengths)))
     bams, jobs, checks = {}, [], []
     for role, platforms in reads.items():
@@ -290,15 +278,13 @@ def prepare_bams(reads, names, fas, paths, folder):
         for platform, r in platforms.items():
             options = name_read_options(role, platform)
             technology = choose_technology(f"{role} {names[role]}", platform, r.chemistry, list_read_files(options, r))
-            planned, more_jobs, more_checks = plan_bams(role, platform, technology, r, options, folder / role, "", targets)
+            planned, more_jobs, more_checks = plan_bams(role, platform, technology, r, options, folder / role, targets, cache)
             bams.update(((role, technology, t), bam) for t, bam in planned.items())
             jobs += more_jobs
             checks += more_checks
     if not jobs:
         log_item("All BAMs given and indexed, or made before")
-    submit(jobs, "reads")
-    for check in checks:
-        check_contigs(*check)
+    submit_alignments(jobs, "reads", checks, cache)
     return bams
 
 
@@ -375,6 +361,21 @@ def write_calls(outdir, rows, with_panel, reference):
     tmp.replace(vcf)
 
 
+def trio_signatures(a):
+    """Bump the respective revision when window placement or evidence scoring changes."""
+    windows = dict(revision=1, samples=a.names, vcf=[file_stamp(p) for p in a.vcf], reference=file_stamp(a.reference),
+                   assemblies={r: [file_stamp(p) for p in haps] for r, haps in a.assemblies.items()},
+                   minimap2=file_stamp(TOOLS["minimap2"]))
+    reads = {}
+    for role, platforms in a.reads.items():
+        for platform, inputs in platforms.items():
+            options = name_read_options(role, platform)
+            reads.update((option, file_stamp(path)) for option, path in list_read_files(options, inputs))
+            if inputs.chemistry:
+                reads[f"{role}_ont_chemistry"] = inputs.chemistry
+    return windows, dict(revision=1, windows=windows, reads=reads, samtools=file_stamp(TOOLS["samtools"]))
+
+
 def main():
     a = parse_args()
     log(f"Date: {time.strftime('%m-%d %H:%M:%S')}")
@@ -387,30 +388,40 @@ def main():
     evidence_dir, panel_dir, offspring_dir, results = (a.out / d for d in ("03-evidence", "04-panel", "05-offspring", "06-results"))
     evidence = evidence_dir / "evidence.tsv"
     with ExitStack() as stack:
-        fas, fasta_paths = open_assemblies(a.assemblies, a.reference, inputs, stack)
+        cache = stack.enter_context(open_cache(a.out, a.input_paths))
+        result_names = ("calls.tsv", "calls.vcf.gz", "steps.tsv", "report.html", "truth.tsv", "transmission.tsv")
+        cache.check_writes(results / (name + ext) for name in result_names for ext in ("", ".tmp"))
+        window_inputs, evidence_inputs = trio_signatures(a)
+        fas, fasta_paths = open_assemblies(a.assemblies, a.reference, inputs, stack, cache)
+        cache.bind("03-evidence", evidence_inputs, [evidence, *scoring_files(evidence_dir)])
         if evidence.exists():
+            with evidence.open() as f:
+                if f.readline().rstrip("\n").split("\t") != list_evidence_fields([r for r in ROLES if "ont" in a.reads[r]]):
+                    raise ValueError(f"{evidence}: unexpected columns; remove it to score these inputs again")
             log_step("Reusing the candidates and their read counts")
             log_item(f"Evidence: {evidence}")
         else:
+            cache.check_writes([Path(f"{evidence}.tmp"), *scoring_files(evidence_dir)])
             windows.mkdir(exist_ok=True)
             db = windows / "placements.sqlite"
             log_step("Aligning bubble windows to the trio assemblies and the reference")
-            map_windows(a.vcf, fas, a.names, fasta_paths, db)
+            map_windows(a.vcf, fas, a.names, fasta_paths, db, cache, window_inputs)
             log_step("Preparing read alignments")
-            bams = prepare_bams(a.reads, a.names, fas, fasta_paths, reads_dir)
+            bams = prepare_bams(a.reads, a.names, fas, fasta_paths, reads_dir, cache)
             log_step("Finding candidate variants and counting their support")
             skipped = Counter()
             score_candidates(extract_variants(a.vcf, fas, a.names, skipped), skipped, fasta_paths, bams, db, evidence)
-        remove_scoring_files(evidence_dir)
+        cache.remove(scoring_files(evidence_dir), keep_inputs=True)
 
         log_step(f"Applying the trio filters (child >= {a.child_min} new-allele reads, >= {a.vaf * 100:g}% of informative; parents >= {a.parent_min} other-allele reads)")
         passing, statuses = filter_evidence(evidence, a.child_min, a.vaf, a.parent_min)
+        cache.note("filters", {key: getattr(a, key) for key in DEFAULTS})
         log_items([("Candidates", statuses.total()), ("Passing the trio filters", len(passing)), *((f"Failing, {k}", v) for k, v in statuses.most_common() if k != "PASS")])
         panel = None
         if a.panel:
             log_step(f"Looking for the new alleles in {len(a.panel)} panel haplotypes (unrelated people)")
             contexts = {r["id"]: fetch_context(parse_variant(r), fas, PANEL_FLANK) for r in passing}
-            panel = screen_panel(passing, contexts, a.panel, panel_dir)
+            panel = screen_panel(passing, contexts, a.panel, panel_dir, cache)
             log_items([("Candidates seen in the panel", sum(1 for s, _ in panel.values() if s))])
         else:
             log_step("Skipping the population filter (no --panel)")
@@ -432,7 +443,7 @@ def main():
                 found, total = match_truth(rows, a.truth, fas["reference", 0], results)
                 log_items([("Truth alleles called (PASS)", f"{found}/{total}")])
             if a.offspring:
-                statuses = assess_transmission(rows, passing, a.offspring, fas, fasta_paths["reference", 0], offspring_dir, results)
+                statuses = assess_transmission(rows, passing, a.offspring, fas, fasta_paths["reference", 0], offspring_dir, results, cache)
                 w = len(str(len(rows)))
                 log_items((name, f"{c['transmitted']:{w}} transmitted, {c['not_transmitted']:{w}} not transmitted, {c['uncertain']:{w}} uncertain") for name, c in statuses.items())
                 log_item("Details in transmission.tsv")
