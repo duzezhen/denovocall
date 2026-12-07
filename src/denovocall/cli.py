@@ -111,7 +111,7 @@ def build_parser(advanced=False):
     g = p.add_argument_group("input")
     g.add_argument("--out", type=Path, required=True, metavar="DIR", help="output directory; rerun the same to resume")
     g.add_argument("--reference", required=True, metavar="FA", help="reference FASTA (e.g. GRCh38) of the calls")
-    g.add_argument("--vcf", nargs=2, required=True, metavar=("VCF1", "VCF2"), help="child liftasm VCFs of H1 and H2, in order")
+    g.add_argument("--vcf", nargs=2, required=True, metavar=("VCF1", "VCF2"), help="child kinasm VCFs of H1 and H2, in order")
     for role in ROLES:
         g.add_argument("--" + role, nargs=3, required=True, metavar=("NAME", "H1", "H2"), help=f"{role} name in the VCFs, haplotype FASTAs")
     for role in ROLES:

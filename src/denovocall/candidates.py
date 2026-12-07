@@ -1,4 +1,4 @@
-"""Read child liftasm bubbles and split non-parental alleles into small edits."""
+"""Read child kinasm bubbles and split non-parental alleles into small edits."""
 from collections import defaultdict, namedtuple
 import gzip
 import re

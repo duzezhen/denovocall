@@ -1,6 +1,6 @@
 """Program metadata for the help, version output and log."""
 NAME = "denovocall"
-DESCRIPTION = "Call small de novo variants in one trio from child liftasm VCFs, trio assemblies and HiFi reads."
+DESCRIPTION = "Call small de novo variants in one trio from child kinasm VCFs, trio assemblies and HiFi reads."
 VERSION = "0.1-r2"
 DATE = "2026/12/06"
 AUTHOR = "Zezhen Du"

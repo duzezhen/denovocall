@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "denovocall"
 dynamic = ["version"]
-description = "Call small de novo variants in one trio from child liftasm VCFs, trio assemblies and HiFi or ONT reads."
+description = "Call small de novo variants in one trio from child kinasm VCFs, trio assemblies and HiFi or ONT reads."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
