@@ -10,7 +10,7 @@
 
 ### Added
 
-- `denovocall`: small de novo variants (SNVs and indels under 50 bp) of one trio from the child's liftasm VCFs, the trio's haplotype assemblies and HiFi or ONT reads, written as `calls.vcf.gz` on the reference; `calls.tsv` lists every candidate that passes the trio filters, with why it is not a call.
+- `denovocall`: small de novo variants (SNVs and indels under 50 bp) of one trio from the child's kinasm VCFs, the trio's haplotype assemblies and HiFi or ONT reads, written as `calls.vcf.gz` on the reference; `calls.tsv` lists every candidate that passes the trio filters, with why it is not a call.
 - Trio filters on the assemblies and reads of each person; `--child-min`, `--vaf` and `--parent-min` re-filter without rescoring.
 - `--panel`: alleles seen in unrelated haplotypes (e.g. HPRC) are marked `panel_shared`.
 - Validation that never changes the calls: offspring transmission (`transmission.tsv`) and `--truth` (`truth.tsv`).

@@ -2,7 +2,7 @@
 
 ## What passes the trio checks?
 
-denovocall starts with alleles in the child's liftasm bubbles that are absent from both parents' genotypes. It checks each candidate against both parents' assemblies and reads.
+denovocall starts with alleles in the child's kinasm bubbles that are absent from both parents' genotypes. It checks each candidate against both parents' assemblies and reads.
 
 | Option | Default | Minimum support |
 | --- | --- | --- |

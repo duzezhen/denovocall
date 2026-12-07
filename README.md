@@ -4,13 +4,30 @@ denovocall uses haplotype assemblies and HiFi reads from a child and both parent
 
 ## Install
 
-Run these commands from the cloned repository.
+### From source
+
+Clone the repository with `git clone https://github.com/duzezhen/denovocall.git`, or unpack the `-src.tar.gz` archive. Run these commands inside the source directory.
 
 ```sh
 conda env create -f environment.yml
 conda activate denovocall
-denovocall -h
 ```
+
+Keep the source directory in place. The environment runs the code from there.
+
+### Offline on Linux x86_64
+
+Download the archive ending in `-linux-x86_64.tar.gz` from the [latest release](https://github.com/duzezhen/denovocall/releases/latest). Copy it to the offline machine as `denovocall-linux.tar.gz`. The bundle includes Python and all dependencies and requires glibc 2.28 or newer.
+
+```sh
+mkdir denovocall-env
+tar -xzf denovocall-linux.tar.gz -C denovocall-env
+source denovocall-env/bin/activate
+conda-unpack
+denovocall -v
+```
+
+Keep the unpacked directory in place. In a new shell, activate it with `source /path/to/denovocall-env/bin/activate`.
 
 ### Bioconda (beta)
 
@@ -23,11 +40,11 @@ In Bash, type `denovocall --off` and press Tab to complete an option.
 
 ## Run a trio
 
-In this example, NA12877 is the child, NA12889 is the father, and NA12890 is the mother. Use the child's two [liftasm](https://github.com/duzezhen/liftasm) VCFs, a reference FASTA, and two haplotype FASTAs plus HiFi reads per person.
+In this example, NA12877 is the child, NA12889 is the father, and NA12890 is the mother. Use the child's two [kinasm](https://github.com/hchenglab-bioinfo/kinasm) VCFs, a reference FASTA, and two haplotype FASTAs plus HiFi reads per person.
 
 ```sh
 denovocall --out trio --reference GRCh38.fa \
-  --vcf NA12877.hap1.bubbles.vcf.gz NA12877.hap2.bubbles.vcf.gz \
+  --vcf out.NA12877.hap1.bubbles.vcf.gz out.NA12877.hap2.bubbles.vcf.gz \
   --child NA12877 NA12877.h1.fa NA12877.h2.fa --child-hifi NA12877.fq.gz \
   --father NA12889 NA12889.h1.fa NA12889.h2.fa --father-hifi NA12889.fq.gz \
   --mother NA12890 NA12890.h1.fa NA12890.h2.fa --mother-hifi NA12890.fq.gz \
