@@ -1,7 +1,7 @@
 """Program metadata for the help, version output and log."""
 NAME = "denovocall"
 DESCRIPTION = "Call small de novo variants in one trio from child kinasm VCFs, trio assemblies and HiFi reads."
-VERSION = "0.1-r3"
+VERSION = "0.1.3"
 DATE = "2026/12/07"
 AUTHOR = "Zezhen Du"
 NOTE = "Added cache tracking and stable BAM names for reruns."

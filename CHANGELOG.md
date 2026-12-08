@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.1-r3 (cache tracking and stable BAM names) (2026-12-07)
+## v0.1.3 (cache tracking and stable BAM names) (2026-12-07)
 
 - Added `cache.json` to track inputs and filter thresholds. Replacing a FASTQ rebuilds the affected alignments. Changing only a filter threshold reuses the trio read counts.
 - Gave generated BAMs stable names such as `hifi.diploid.bam` and `hifi.reference.bam`. ONT BAMs use the `ont-r9` or `ont-r10` prefix.
