@@ -1,4 +1,4 @@
-name: Bioconda package test
+name: Test release source
 
 on:
   pull_request:
@@ -17,31 +17,22 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Check Bash completion from the clone
-        shell: bash
-        run: |
-          source "$CONDA/etc/profile.d/conda.sh"
-          conda env create -p "$RUNNER_TEMP/clone-env" -f environment.yml
-          conda activate "$RUNNER_TEMP/clone-env"
-          complete -p denovocall
-
-      - name: Prepare the recipe from this commit
+      - name: Install and test the source archive
         shell: bash
         run: |
           set -euo pipefail
           version=$(sed -n 's/^VERSION = "\([^"]*\)"$/\1/p' src/denovocall/program.py)
           out="$RUNNER_TEMP/source"
           bash .github/scripts/package_release.sh "v$version" "$out" HEAD
-          mkdir -p "$RUNNER_TEMP/recipe"
-          sed "s|^  url: .*|  url: file://$out/denovocall-v$version-src.tar.gz|" \
-            "$out/meta.yaml" > "$RUNNER_TEMP/recipe/meta.yaml"
-          cp "$out/run_test.sh" "$RUNNER_TEMP/recipe/"
-
-      - name: Build and test the Conda package
-        shell: bash
-        run: |
-          set -euo pipefail
-          "$CONDA/bin/conda" create -qy -p "$RUNNER_TEMP/builder" --override-channels -c conda-forge conda-build
-          export CONDA_CHANNEL_PRIORITY=strict
-          "$RUNNER_TEMP/builder/bin/conda-build" --no-anaconda-upload --override-channels \
-            -c conda-forge -c bioconda --croot "$RUNNER_TEMP/conda-bld" "$RUNNER_TEMP/recipe"
+          tar -xzf "$out/denovocall-v$version-src.tar.gz" -C "$out"
+          cd "$out/denovocall-v$version"
+          source "$CONDA/etc/profile.d/conda.sh"
+          conda env create -p "$RUNNER_TEMP/test-env" -f environment.yml
+          conda activate "$RUNNER_TEMP/test-env"
+          complete -p denovocall
+          test "$(denovocall -v)" = "denovocall $version"
+          test "$(python -c 'from importlib.metadata import version; print(version("denovocall"))')" = "$version"
+          tests="$PWD/.github/bioconda"
+          cd "$(mktemp -d)"
+          bash "$tests/test_trio.sh"
+          python "$tests/check_workers.py"
