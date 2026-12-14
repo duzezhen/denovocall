@@ -54,7 +54,7 @@ denovocall --out trio --reference GRCh38.fa \
 Open `trio/06-results/report.html` to review the calls. In the same directory, `calls.tsv` lists candidates that passed the trio checks. Its `PASS` rows form `calls.vcf.gz`.
 
 - **Haplotypes.** Supply VCFs and FASTAs in H1, H2 order. Each VCF uses its child haplotype's coordinates. For each trio member `NAME`, both VCFs need columns `NAME.hap1` and `NAME.hap2`. Each person's two FASTAs must use distinct contig names.
-- **Existing BAMs.** To skip read alignment for the child, replace `--child-hifi NA12877.fq.gz` with `--child-hifi-bam NA12877.diploid.bam --child-hifi-ref-bam NA12877.GRCh38.bam`. The first BAM is aligned to the child's diploid genome (both haplotypes), the second to the reference. Both must be coordinate-sorted. The same options exist for each parent.
+- **Existing BAMs.** To skip read alignment for the child, replace `--child-hifi NA12877.fq.gz` with `--child-hifi-bam NA12877.diploid.bam`, a coordinate-sorted BAM on the child's diploid genome (both haplotypes). The same option exists for each parent. Without a BAM, denovocall aligns the reads and keeps only those near the candidates.
 
 ## Common options
 

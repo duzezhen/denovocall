@@ -5,9 +5,9 @@ _denovocall_complete() {
 
     local options=(
         --out --reference --vcf --child --father --mother
-        --{child,father,mother}-{hifi,ont}{,-bam,-ref-bam}
+        --{child,father,mother}-{hifi,ont}{,-bam}
         --child-min --vaf --parent-min --panel --truth
-        --offspring --offspring-{hifi,ont}{,-bam,-ref-bam}
+        --offspring --offspring-{hifi,ont}{,-bam}
         --minimap2 --samtools -t -j --run
         -h --help -H --advanced -v --version
     )

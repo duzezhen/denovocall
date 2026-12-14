@@ -114,7 +114,7 @@ def native_lookup(seq, shift, cand, native):
     return lookup
 
 
-def read_bubbles(vcf_paths, names, skipped=None):
+def read_bubbles(vcf_paths, names, skipped):
     """Yield child bubbles with at least one allele absent from both parental GTs."""
     for h, path in enumerate(vcf_paths):
         with (gzip.open if str(path).endswith((".gz", ".bgz")) else open)(path, "rt") as src:
@@ -143,8 +143,7 @@ def read_bubbles(vcf_paths, names, skipped=None):
                 if not eligible:
                     continue
                 if any(set(a)-set("ACGT") for a in alleles) or max(map(len, alleles)) > MAX_ALLELE:
-                    if skipped is not None:
-                        skipped[f"VCF records with non-ACGT or over-{MAX_ALLELE // 1000}-kb alleles"] += 1
+                    skipped[f"VCF records with non-ACGT or over-{MAX_ALLELE // 1000}-kb alleles"] += 1
                     continue
                 mt = next((x[3:].split(",") for x in fields[7].split(";") if x.startswith("MT=")), ["."])
                 mt = mt * len(alleles) if mt == ["."] else mt

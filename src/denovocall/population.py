@@ -1,21 +1,19 @@
-"""Population filter: look for the passing alleles in unrelated haplotypes (a panel, e.g. HPRC)."""
-import csv
-import hashlib
+"""Population filter: look for the passing alleles in unrelated haplotypes (a panel, e.g. HPRC).
+
+The trio's STRICT windows holding the sites are placed on each panel haplotype as on the trio (placement.py);
+a haplotype spans a site placed there and shares it when its bases at the site and EXACT_FLANK on both sides
+equal the candidate allele and its child flanks.
+"""
 from pathlib import Path
 import re
-from tempfile import TemporaryDirectory
 
-from .cache import file_stamp
+from .evidence import fetch_context, parse_variant
 from .logger import log_item
-from .mapping import TOOLS, asm5_command
-from .projection import MIN_IDENTITY, MIN_MAPQ, passes_paf_filters, read_cs
-from .submit import submit, threads
-from .tsv import write_table
+from .liftover import revcomp, target_sequence
+from .placement import STRICT, align_batches, place_paf
+from .submit import submit
 
 EXACT_FLANK = 20   # exact match required around the candidate allele
-SPAN = 500         # the panel alignment must span this far on both sides
-PANEL_FLANK = 3000  # query sequence on either side of the variant
-CACHE_KEY = f"exact{EXACT_FLANK}-span{SPAN}-mapq{MIN_MAPQ}-identity{round(MIN_IDENTITY*100)}-v2\n"
 
 
 def read_panel(paths):
@@ -45,55 +43,6 @@ def read_panel(paths):
     return targets
 
 
-def write_queries(path, queries, salt, cache=None):
-    """Write the query FASTA and return the signature used by its alignments."""
-    digest = hashlib.sha256(salt.encode())
-    for name, (seq, start, end) in queries.items():
-        digest.update(f"{name}\t{start}\t{end}\t{seq}\n".encode())
-    key = digest.hexdigest()[:16]
-    if cache is not None:
-        cache.bind(path.relative_to(cache.out), {"queries": key}, [path])
-    if not path.exists():
-        tmp = Path(f"{path}.tmp")
-        if cache is not None:
-            cache.check_writes([tmp, path])
-        with tmp.open("w") as f:
-            f.writelines(f">{name}\n{seq}\n" for name, (seq, _, _) in queries.items())
-        tmp.replace(path)
-    return key
-
-
-def find_panel_matches(paf, contexts):
-    """Return (variants spanned, variants with an exact allele and flanks) for one panel haplotype."""
-    shared, spanning = set(), set()
-    for line in paf:
-        x = line.rstrip().split("\t")
-        key = x[0]
-        seq, start, end = contexts[key]
-        length, qs, qe = map(int, x[1:4])
-        if not passes_paf_filters(x) or qs > start - SPAN or qe < end + SPAN:
-            continue
-        spanning.add(key)
-        if set(seq[start-EXACT_FLANK:end+EXACT_FLANK]) - set("ACGT"):
-            continue  # an exact run cannot vouch for unknown bases
-        q = qs
-        if x[4] == "-":
-            q, start, end = length - qe, length - end, length - start
-        for op in re.finditer(r":(\d+)|\*[a-z]{2}|[+-][a-z]+", read_cs(x), re.I):
-            token = op[0]
-            if token[0] == ":":
-                n = int(op[1])
-                if q <= start - EXACT_FLANK and q + n >= end + EXACT_FLANK:
-                    shared.add(key)
-                    break
-                q += n
-            elif token[0] == "+":
-                q += len(token) - 1
-            elif token[0] == "*":
-                q += 1
-    return spanning, shared
-
-
 def panel_names(targets, cache):
     """Keep each FASTA's table name when other panel members are added or removed."""
     names = dict(cache.entries.get("04-panel/names", {}))
@@ -112,42 +61,53 @@ def panel_names(targets, cache):
     return names
 
 
-def screen_panel(candidates, contexts, targets, panel_dir, cache):
-    """Return the number of sharing and spanning panel haplotypes per candidate."""
-    counts = {c["id"]: [0, 0] for c in candidates}
+def candidate_alleles(passing, fas):
+    """Return {id: candidate allele with EXACT_FLANK child bases on both sides}, None where they are not all A/C/G/T."""
+    alleles = {}
+    for row in passing:
+        seq, start, end = fetch_context(parse_variant(row), fas, EXACT_FLANK)
+        allele = seq[start-EXACT_FLANK:end+EXACT_FLANK] if start >= EXACT_FLANK and len(seq)-end >= EXACT_FLANK else ""
+        alleles[row["id"]] = None if not allele or set(allele) - set("ACGT") else allele
+    return alleles
+
+
+def find_panel_matches(paf, sites, windows, alleles):
+    """Return (sites spanned, sites sharing the candidate allele) on one panel haplotype from its PAF: a site is
+    spanned where it is placed (STRICT), and its bases there are rebuilt from the window and the cs string."""
+    spanning, shared = set(), set()
+    for site, p, hit in place_paf(paf, sites, STRICT):
+        spanning.add(site)
+        if alleles[site] is None:
+            continue
+        segment = target_sequence(hit, windows[hit.query], p.start-EXACT_FLANK, p.end+EXACT_FLANK)
+        if segment and (segment if p.strand == "+" else revcomp(segment)) == alleles[site]:
+            shared.add(site)
+    return spanning, shared
+
+
+def screen_panel(passing, fas, windows, sites, targets, panel_dir, cache, source):
+    """Return [sharing, spanning] panel haplotypes per candidate of PASSING.
+
+    WINDOWS is {name: sequence} of the trio windows holding the candidates, SITES {window: [(id, a, b)]};
+    SOURCE identifies the windows (see placement.align_batches).
+    """
+    counts = {row["id"]: [0, 0] for row in passing}
     if not counts:
         return counts
-    panel_dir.mkdir(parents=True, exist_ok=True)
-    mapper = file_stamp(TOOLS["minimap2"])
-    with TemporaryDirectory(dir=panel_dir) as work:
-        queries = Path(work) / "queries.fa"
-        key = write_queries(queries, {k: contexts[k] for k in sorted(counts)}, CACHE_KEY)
-        tables = []
-        with cache.batch():
-            names = panel_names(targets, cache)
-            for target in targets:
-                tsv = panel_dir / f"{names[str(target)]}.tsv"
-                entry = f"04-panel/{tsv.name}"
-                inputs = {"queries": key, "fasta": file_stamp(target), "minimap2": mapper}
-                cache.bind(entry, inputs, [tsv, tsv.with_suffix(".paf")])
-                tables.append(tsv)
-        jobs = []
-        for target, tsv in zip(targets, tables):
-            if not tsv.is_file():
-                paf = tsv.with_suffix(".paf")
-                jobs.append((target.name, asm5_command(target, [queries], paf, threads()), paf))
-        if len(jobs) < len(tables):
-            log_item(f"Panel haplotypes reused from a previous run: {len(tables) - len(jobs)}")
-        submit(jobs, "panel")
-    for tsv in tables:
-        if not tsv.is_file():
-            with tsv.with_suffix(".paf").open() as paf:
-                spanning, shared = find_panel_matches(paf, contexts)
-            cache.check_writes([tsv, Path(f"{tsv}.tmp")])
-            write_table(tsv, ("id", "sharing"), ((cid, int(cid in shared)) for cid in sorted(spanning)))
-            cache.remove([tsv.with_suffix(".paf")])
-        with tsv.open() as handle:
-            for row in csv.DictReader(handle, delimiter="\t"):
-                counts[row["id"]][1] += 1
-                counts[row["id"]][0] += int(row["sharing"])
+    alleles = candidate_alleles(passing, fas)
+    with cache.batch():
+        names = panel_names(targets, cache)
+    pafs, jobs = align_batches(windows, {names[str(t)]: t for t in targets}, STRICT, panel_dir, cache, source)
+    if len(jobs) < sum(map(len, pafs.values())):
+        log_item(f"Panel alignments reused from a previous run: {sum(map(len, pafs.values())) - len(jobs)}")
+    submit(jobs, "panel")
+    for label, paths in pafs.items():
+        spanning, shared = set(), set()
+        for path in paths:
+            more_spanning, more_shared = find_panel_matches(path, sites, windows, alleles)
+            spanning |= more_spanning
+            shared |= more_shared
+        for site in spanning:
+            counts[site][1] += 1
+            counts[site][0] += site in shared
     return counts

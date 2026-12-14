@@ -1,4 +1,5 @@
-from collections import Counter, namedtuple
+from bisect import bisect_right
+from collections import Counter, defaultdict, namedtuple
 import gzip
 from itertools import islice
 import math
@@ -19,12 +20,12 @@ from .submit import submit, threads
 PLATFORMS = {"hifi": "HiFi", "ont": "ONT"}  # read platforms, as named in the log
 PRESETS = {"hifi": "map-hifi", "r9": "map-ont", "r10": "lr:hq"}  # minimap2 preset of each technology
 READ_STEMS = {"hifi": "hifi", "r9": "ont-r9", "r10": "ont-r10"}
-TARGETS = {"native": "diploid", "reference": "reference"}
 ONT_SAMPLE, R10_MIN_QUALITY = 2000, 17  # reads sampled; median read quality from which ONT counts as R10
 UNMAPPED, SECONDARY, DUPLICATE, SUPPLEMENTARY = 0x4, 0x100, 0x400, 0x800  # SAM flags
 
 TOOLS = {"minimap2": "minimap2", "samtools": "samtools"}  # the programs jobs run, as absolute paths by set_tools
-Reads = namedtuple("Reads", "fastq bam chemistry")  # bam: {target: given BAM or None}; chemistry: r9, r10 or None
+# bam: BAM on the diploid genome or None; chemistry: r9, r10 or None
+Reads = namedtuple("Reads", "fastq bam chemistry")
 
 
 def set_tools(paths):
@@ -125,20 +126,21 @@ def choose_technology(who, platform, chemistry, files):
     return found[0]
 
 
-def alignment_command(path, fastas, technology, source, threads):
+def alignment_command(path, fastas, technology, source, threads, regions):
+    """Return the shell command aligning the reads SOURCE to the diploid genome FASTAS (H1, H2) into PATH.tmp, sorted
+    and indexed, keeping the primary alignments overlapping the BED file REGIONS."""
     fastq = None if is_bam(source) else source
     samtools, io_threads = TOOLS["samtools"], str(min(4, threads))
     pipe = [] if fastq else [shlex.join([samtools, "fastq", "-n", "-F", f"0x{SECONDARY | DUPLICATE | SUPPLEMENTARY:X}", str(source)])]
-    steps = []
-    reference = shlex.quote(str(fastas[0]))
-    if len(fastas) == 2:
-        temp = shlex.quote(str(path.parent / ".diploid.XXXXXXXX"))
-        concat = " && echo && ".join(shlex.join(["gzip", "-cdf", "--", str(h)]) for h in fastas)
-        reference = '"$diploid"'
-        steps = [f"diploid=$(mktemp {temp})", """trap 'rm -f -- "$diploid"' EXIT""", f"( {concat} ) > {reference}"]
+    temp = shlex.quote(str(path.parent / ".diploid.XXXXXXXX"))
+    concat = " && echo && ".join(shlex.join(["gzip", "-cdf", "--", str(h)]) for h in fastas)
+    reference = '"$diploid"'
+    steps = [f"diploid=$(mktemp {temp})", """trap 'rm -f -- "$diploid"' EXIT""", f"( {concat} ) > {reference}"]
     mapper = shlex.join([TOOLS["minimap2"], "-ax", PRESETS[technology], "-t", str(threads)])
     sort = shlex.join([samtools, "sort", "-@", io_threads, "-m", "1G", "-O", "BAM", "-o", f"{path}.tmp", "-"])
-    pipe += [f"{mapper} {reference} {shlex.quote(str(fastq or '-'))}", sort]
+    pipe.append(f"{mapper} {reference} {shlex.quote(str(fastq or '-'))}")
+    pipe.append(shlex.join([samtools, "view", "-u", "-F", f"0x{UNMAPPED | SECONDARY | SUPPLEMENTARY:X}", "-L", str(regions), "-"]))
+    pipe.append(sort)
     steps += [" | ".join(pipe), shlex.join([samtools, "index", "-c", "-@", io_threads, "-o", f"{path}.csi", f"{path}.tmp"])]
     return "; ".join(steps)
 
@@ -147,8 +149,39 @@ def index_command(bam, index, threads):
     return shlex.join([TOOLS["samtools"], "index", "-c", "-@", str(min(4, threads)), "-o", f"{index}.tmp", str(bam)])
 
 
-def asm5_command(target, queries, paf, threads, *flags):
-    return shlex.join([TOOLS["minimap2"], "-cx", "asm5", "--cs", "-N20", *flags, "-v1", "-t", str(threads), "-o", f"{paf}.tmp", str(target), *map(str, queries)])
+def merge_regions(intervals, pad, lengths):
+    """Return INTERVALS, (contig, start, end), widened by PAD within the contig LENGTHS {contig: length}, sorted and merged."""
+    merged = []
+    for c, s, e in sorted((c, max(0, s-pad), min(e+pad, lengths[c])) for c, s, e in intervals):
+        if merged and merged[-1][0] == c and s <= merged[-1][2]:
+            merged[-1][2] = max(merged[-1][2], e)
+        else:
+            merged.append([c, s, e])
+    return [tuple(x) for x in merged]
+
+
+def write_regions(path, regions):
+    """Write REGIONS, sorted (contig, start, end) intervals, as a BED file."""
+    tmp = Path(f"{path}.tmp")
+    with tmp.open("w") as f:
+        f.writelines(f"{c}\t{s}\t{e}\n" for c, s, e in regions)
+    tmp.replace(path)
+
+
+def covers(bed, regions):
+    """True if every interval of REGIONS lies inside one interval of the BED file (sorted and merged, as
+    write_regions writes merge_regions)."""
+    starts, ends = defaultdict(list), defaultdict(list)
+    with open(bed) as f:
+        for line in f:
+            c, s, e = line.split("\t")
+            starts[c].append(int(s))
+            ends[c].append(int(e))
+    for c, s, e in regions:
+        i = bisect_right(starts[c], s) - 1
+        if i < 0 or ends[c][i] < e:
+            return False
+    return True
 
 
 def usable_index(bam, index, min_mtime=0, min_ctime=0):
@@ -174,66 +207,77 @@ def submit_alignments(jobs, step, checks, cache):
         submit(jobs, step)
     finally:
         with cache.batch():
-            for path, expected, name, inputs in checks:
+            for path, expected, name in checks:
                 if path.is_file():
                     if read_contigs(path) != expected:
                         raise ValueError(f"{path}: contigs differ from {name}")
-                    cache.note(path.relative_to(cache.out), dict(inputs, bam=file_stamp(path)))
+                    key = str(path.relative_to(cache.out))
+                    cache.note(key, dict(cache.entries[key], bam=file_stamp(path)))
 
 
-def plan_bams(who, platform, technology, reads, options, folder, targets, cache):
-    bams, jobs, checks = {}, [], []
-    for target, (fastas, expected) in targets.items():
-        given = reads.bam.get(target)
-        stem = f"{READ_STEMS[technology]}.{TARGETS[target]}"
-        output = folder / f"{stem}.bam"
-        path = Path(given).absolute() if given else output
-        if not given:
-            source = reads.fastq or next(b for b in reads.bam.values() if b)
-            inputs = dict(reads=file_stamp(source), target=[file_stamp(p) for p in fastas],
-                          preset=PRESETS[technology], tools={k: file_stamp(p) for k, p in TOOLS.items()})
-            record = cache.entries.get(str(path.relative_to(cache.out)))
-            if not path.is_file() or record != dict(inputs, bam=file_stamp(path)):
-                cache.remove([path, Path(f"{path}.csi"), Path(f"{path}.bai")])
-        index = None
-        place = "own diploid genome" if target == "native" else "the reference"
-        name = f"{who}'s diploid genome" if target == "native" else place  # what its contigs must be
-        if not path.exists():  # indexed by the job
-            if given:
-                raise FileNotFoundError(f"{options[target]} {path}: file not found")
-            folder.mkdir(parents=True, exist_ok=True)
-            cache.check_writes([Path(f"{path}.csi")])
-            jobs.append((f"{who} {PLATFORMS[platform]} reads to {place}", alignment_command(path, fastas, technology, source, threads()), path))
-            checks.append((path, expected, name, inputs))
+def plan_bam(who, platform, technology, reads, options, folder, fastas, expected, regions, cache):
+    """Return the BAM (path, index) of one person's reads of one platform on the diploid genome FASTAS (contigs
+    EXPECTED), with the jobs and checks to make it.
+
+    A given BAM is used whole. Otherwise the reads are aligned keeping the alignments overlapping REGIONS, sorted
+    (contig, start, end) intervals, recorded in BAM.bed; a BAM made before is reused if its inputs are the same
+    and its BED covers REGIONS. The inputs are recorded before the job, which publishes the BAM only on success,
+    so a BAM finished by a run killed before stamping it is reused too.
+    """
+    jobs, checks = [], []
+    stem = f"{READ_STEMS[technology]}.diploid"
+    output = folder / f"{stem}.bam"
+    path = Path(reads.bam).absolute() if reads.bam else output
+    bed = Path(f"{output}.bed")
+    name = f"{who}'s diploid genome"
+    if not reads.bam:
+        source = reads.fastq
+        inputs = dict(reads=file_stamp(source), target=[file_stamp(p) for p in fastas],
+                      preset=PRESETS[technology], tools={k: file_stamp(p) for k, p in TOOLS.items()})
+        key = str(path.relative_to(cache.out))
+        record = dict(cache.entries.get(key) or {})
+        made = record.pop("bam", None)
+        if (path.is_file() and bed.is_file() and record == dict(inputs, regions=file_stamp(bed))
+                and made in (None, file_stamp(path)) and covers(bed, regions)):
+            cache.note(key, dict(record, bam=file_stamp(path)))
         else:
-            contigs = read_contigs(path)
-            if contigs != expected:
-                if not given:
-                    raise ValueError(f"{path}: contigs differ from {name}; the inputs changed, so use a new --out")
-                if not contigs:
-                    raise ValueError(f"{options[target]} {path} has no alignments; give unaligned reads to {options['fastq']}")
-                remedy = (f"a BAM on the reference goes to {options['reference']}" if target == "native" else
-                          f"a BAM aligned to the individual's diploid genome goes to {options['native']}" if "native" in options else
-                          "it must be aligned to the --reference FASTA")
-                raise ValueError(f"{options[target]} {path}: contigs differ from {name}; {remedy}")
-            sidecars = [p for ext in (".csi", ".bai", ".crai")
-                        for p in (Path(f"{path}{ext}"), path.with_suffix(ext))]
-            stamp = path.stat()
-            record = cache.entries.get(str(output.relative_to(cache.out)), {})
-            min_ctime = stamp.st_ctime_ns if given and record.get("bam") != file_stamp(path) else 0
-            index = next((p for p in sidecars if usable_index(path, p, stamp.st_mtime_ns, min_ctime)), None)
-            if index is None:
-                index = folder / f"{stem}.given.csi" if given else Path(f"{path}.csi")
-                if given:
-                    if any(p.parent.resolve() / p.name == index for p in sidecars):
-                        index = folder / f"{stem}.given.local.csi"
-                    cache.bind(os.path.relpath(index, cache.out), file_stamp(path), [index])
-                if not given or not usable_index(path, index):
-                    cache.remove([index])
-                    folder.mkdir(parents=True, exist_ok=True)
-                    jobs.append((f"{who} index of {path.name}", index_command(path, index, threads()), index))
-        bams[target] = (path, index)
-    return bams, jobs, checks
+            cache.remove([path, Path(f"{path}.csi"), Path(f"{path}.bai"), bed])
+    index = None
+    # indexed by the job
+    if not path.exists():
+        if reads.bam:
+            raise FileNotFoundError(f"{options['bam']} {path}: file not found")
+        folder.mkdir(parents=True, exist_ok=True)
+        cache.check_writes([Path(f"{path}.csi"), bed, Path(f"{bed}.tmp")])
+        write_regions(bed, regions)
+        cache.note(key, dict(inputs, regions=file_stamp(bed)))
+        jobs.append((f"{who} {PLATFORMS[platform]} reads to own diploid genome", alignment_command(path, fastas, technology, source, threads(), bed), path))
+        checks.append((path, expected, name))
+    else:
+        contigs = read_contigs(path)
+        if contigs != expected:
+            if not reads.bam:
+                raise ValueError(f"{path}: contigs differ from {name}; the inputs changed, so use a new --out")
+            if not contigs:
+                raise ValueError(f"{options['bam']} {path} has no alignments; give unaligned reads to {options['fastq']}")
+            raise ValueError(f"{options['bam']} {path}: contigs differ from {name}; the BAM must be aligned to the "
+                             "individual's diploid genome (both haplotype FASTAs)")
+        sidecars = [p for ext in (".csi", ".bai", ".crai") for p in (Path(f"{path}{ext}"), path.with_suffix(ext))]
+        stamp = path.stat()
+        record = cache.entries.get(str(output.relative_to(cache.out)), {})
+        min_ctime = stamp.st_ctime_ns if reads.bam and record.get("bam") != file_stamp(path) else 0
+        index = next((p for p in sidecars if usable_index(path, p, stamp.st_mtime_ns, min_ctime)), None)
+        if index is None:
+            index = folder / f"{stem}.given.csi" if reads.bam else Path(f"{path}.csi")
+            if reads.bam:
+                if any(p.parent.resolve() / p.name == index for p in sidecars):
+                    index = folder / f"{stem}.given.local.csi"
+                cache.bind(os.path.relpath(index, cache.out), file_stamp(path), [index])
+            if not reads.bam or not usable_index(path, index):
+                cache.remove([index])
+                folder.mkdir(parents=True, exist_ok=True)
+                jobs.append((f"{who} index of {path.name}", index_command(path, index, threads()), index))
+    return (path, index), jobs, checks
 
 
 def open_bam(path, index, stack):

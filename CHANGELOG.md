@@ -1,32 +1,10 @@
 # Changelog
 
-## v0.1.3 (cache tracking and stable BAM names) (2026-12-07)
+## v0.2.1 (one placement pipeline, no reference BAMs) (2026-12-11)
 
-- Added `cache.json` to track inputs and filter thresholds. Replacing a FASTQ rebuilds the affected alignments. Changing only a filter threshold reuses the trio read counts.
-- Gave generated BAMs stable names such as `hifi.diploid.bam` and `hifi.reference.bam`. ONT BAMs use the `ont-r9` or `ont-r10` prefix.
-- Protected input files during cleanup and prevented jobs from an interrupted run from overwriting a later run’s results.
-- To resume work from an older version, use a new `--out` and pass existing BAMs with the BAM options.
-
-## v0.1-r2 (README updates and Bioconda packaging) (2026-12-06)
-
-- Check PASS and filtered candidates in offspring using reads on their diploid assemblies and the reference. Both views appear in the HTML report and `transmission.tsv`.
-- Simplified the README with Conda installation instructions and a trio example using an HPRC panel.
-- Changed the version shortcut from `-V` to `-v`. `--version` is also available.
-
-## v0.1-r1 (first public release) (2026-11-24)
-
-### Added
-
-- `denovocall`: small de novo variants (SNVs and indels under 50 bp) of one trio from the child's kinasm VCFs, the trio's haplotype assemblies and HiFi or ONT reads, written as `calls.vcf.gz` on the reference; `calls.tsv` lists every candidate that passes the trio filters, with why it is not a call.
-- Trio filters on the assemblies and reads of each person; `--child-min`, `--vaf` and `--parent-min` re-filter without rescoring.
-- `--panel`: alleles seen in unrelated haplotypes (e.g. HPRC) are marked `panel_shared`.
-- Validation that never changes the calls: offspring transmission (`transmission.tsv`) and `--truth` (`truth.tsv`).
-- `steps.tsv` and the end of the log: how many candidates each filter removes and how many are left.
-- `report.html`: one offline page with the filters, the calls with their offspring, the other candidates by filter, the truth and the column notes, with search and sorting; `denovocall-report OUT [LOG]` writes it again.
-- Local or slurm/sge/pbs/lsf runs (`-t`, `-j`, `--run`) whose calls and tables do not depend on them; a rerun with the same inputs resumes.
-- `--minimap2` and `--samtools` choose the programs. `src/denovocall/program.py` holds the name, version and date that `-h`, `-V` and the log show.
-- Layout: the package is in `src/denovocall/`; run `python denovocall.py` from a clone, or `pip install .` for the commands `denovocall` and `denovocall-report`.
-
-### Fixed
-
-- Offspring haplotype alignments are named by the call queries again, so a rerun with other calls (e.g. a new `--child-min`) aligns them anew. Before, offspring reads overwrote that key and the old alignments were reused.
+- Removed the reference BAMs and their options (`--ROLE-hifi-ref-bam`, `--ROLE-ont-ref-bam`, `--offspring-hifi-ref-bam`, `--offspring-ont-ref-bam`). Reads are counted only on each person's diploid genome.
+- Trio, panel and offspring share one placement module: 10 kb flanks placed uniquely with minimap2 asm5, then other copies of the site in the parents and offspring found with 1 kb flanks and asm20. A parent's reads at those copies count against the candidate.
+- A parent whose assembly carries the candidate allele removes it without reads. A parent haplotype whose copies of the site reach minimap2's report limit removes it in the read step (`ROLE_saturated`). A parent haplotype with no placement or copy still lets an indel be judged on the other haplotype.
+- Generated BAMs keep only reads near the candidates, about a tenth of a whole-genome BAM. Given BAMs are used as they are. Placements are in `01-placement`; resume runs of older versions with a new `--out`.
+- Offspring with candidate reads at a site found at most once on each haplotype count as carriers even if the assembly missed the allele.
+- Scheduler jobs end themselves within minutes when the run that started them is killed; BAMs they finished are reused on resume.

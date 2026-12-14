@@ -2,7 +2,7 @@
 
 ## What passes the trio checks?
 
-denovocall starts with alleles in the child's kinasm bubbles that are absent from both parents' genotypes. It checks each candidate against both parents' assemblies and reads.
+denovocall starts with alleles in the child's kinasm bubbles that are absent from both parents' genotypes. It places 10 kb on each side of each candidate on each haplotype of the trio and keeps unique placements. A parent whose assembly carries the candidate allele removes it at once. For the rest, each person's reads are counted at the placed site, and each parent's reads also at other copies of the site in that parent, so that reads from a paralog count against the candidate. A parent haplotype whose copies of the site reach minimap2's report limit removes the candidate, as copies, and their reads, may be missing.
 
 | Option | Default | Minimum support |
 | --- | --- | --- |

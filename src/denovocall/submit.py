@@ -20,9 +20,16 @@ import uuid
 from .cache import active_cache
 from .logger import format_time, log_command, log_item, log_progress
 
-CONFIG = dict(threads=1, parallel=1, run=("local", ""), sample="denovocall")  # set by configure()
-BATCH_TAG = 6       # random hex digits that end a batch name
-SHOWN_COMMANDS = 10  # commands logged per batch; above twice as many jobs, progress goes in steps of 10%
+# set by configure()
+CONFIG = dict(threads=1, parallel=1, run=("local", ""), sample="denovocall")
+# random hex digits that end a batch name
+BATCH_TAG = 6
+# commands logged per batch; above twice as many jobs, progress goes in steps of 10%
+SHOWN_COMMANDS = 10
+# seconds between heartbeats of a waiting submit()
+BEAT = 30
+# a worker checks the heartbeat this often (s) and ends after this many checks without one
+WATCH = 60, 5
 
 # Submit a job script on stdin and wait for it to end: (submit, CPU request, job name, cancel).
 SCHEDULERS = {
@@ -47,15 +54,26 @@ def parse_run(spec):
     return system, opts
 
 
-def write_worker(path, group, stop):
+def write_worker(path, group, stop, beat):
     """Write to PATH a bash script running each (label, command, OUT) of GROUP in turn.
 
     A command writes OUT.tmp, renamed to OUT on success; its messages go to OUT.log, kept on
     failure. A failure creates STOP, so that no worker starts a further job. Finished jobs are
     skipped, so a script started again (e.g. requeued by the scheduler) resumes.
+
+    submit() rewrites BEAT while it waits. A watchdog ends the worker and its commands when BEAT stays
+    unchanged for WATCH[0] * WATCH[1] seconds: the run that started it was killed (e.g. by scancel,
+    which may SIGKILL denovocall before it can cancel its jobs). It compares contents, not times, so
+    clocks may differ between nodes. A run suspended that long (Ctrl-Z, scontrol suspend) loses its
+    workers too; a rerun resumes.
     """
     q = shlex.quote
-    lines = ["#!/bin/bash", f"cd {q(os.getcwd())} || exit 1"]
+    every, checks = WATCH
+    watchdog = (f"trap 'kill $! 2>/dev/null; exit' TERM; last= n=0; while sleep {every} & wait $!; do b=$(cat {q(str(beat))} 2>/dev/null) || b=; "
+                f"if [ \"$b\" = \"$last\" ]; then n=$((n+1)); [ $n -ge {checks} ] && kill -TERM 0; "
+                f"else n=0; last=$b; fi; done")
+    lines = ["#!/bin/bash", f"cd {q(os.getcwd())} || exit 1",
+             f"( {watchdog} ) & watchdog=$!", "trap 'kill $watchdog 2>/dev/null' EXIT"]
     for _, cmd, out in group:
         tmp, log = f"{out}.tmp", f"{out}.log"
         lines += [f"[ -e {q(str(stop))} ] && exit 0",
@@ -91,8 +109,8 @@ def configure(threads, parallel, run, sample):
 
 
 def find_batch_files(folder, step):
-    """Return the worker scripts, logs and stop files that submit() left in FOLDER for batches of STEP."""
-    name = re.compile(rf".+-{step}-[0-9a-f]{{{BATCH_TAG}}}(\.\d+\.(sh|log)|\.stop)")
+    """Return the worker scripts, logs, stop and heartbeat files that submit() left in FOLDER for batches of STEP."""
+    name = re.compile(rf".+-{step}-[0-9a-f]{{{BATCH_TAG}}}(\.\d+\.(sh|log)|\.stop|\.beat)")
     return [f for f in folder.iterdir() if name.fullmatch(f.name)]
 
 
@@ -109,7 +127,8 @@ def submit(jobs, step):
     jobs carry the name, and a cancel matches it.
 
     Each job may use -t CPUs. Finished jobs survive a failure or an interruption, so a rerun
-    resumes. Ctrl-C or SIGTERM stops the workers and cancels their scheduler jobs.
+    resumes. Ctrl-C or SIGTERM stops the workers and cancels their scheduler jobs; if this process
+    is killed outright, the workers end themselves once its heartbeat stops (see write_worker).
     """
     todo = [(label, cmd, Path(out).absolute()) for label, cmd, out in jobs if not Path(out).exists()]
     if not todo:
@@ -130,14 +149,16 @@ def submit(jobs, step):
     if len(todo) > SHOWN_COMMANDS:
         log_item(f"... and {len(todo) - SHOWN_COMMANDS} more jobs of the same kind")
     stop = todo[0][2].parent / f"{name}.stop"
+    beat = stop.with_suffix(".beat")
     scripts = [stop.with_name(f"{name}.{k+1}.sh") for k in range(len(groups))]
     logs = [s.with_suffix(".log") for s in scripts]
     cache = active_cache.get()
     if cache:
-        cache.check_writes([stop, *scripts, *logs, *(Path(f"{out}{suffix}") for _, _, out in todo
+        cache.check_writes([stop, beat, *scripts, *logs, *(Path(f"{out}{suffix}") for _, _, out in todo
                                                      for suffix in ("", ".tmp", ".log"))])
+    beat.write_text(f"{time.time()}\n")
     for script, group in zip(scripts, groups):
-        write_worker(script, group, stop)
+        write_worker(script, group, stop, beat)
     for _, _, out in todo:
         Path(f"{out}.log").unlink(missing_ok=True)  # so that a failure never points to an old log
     workers, done = [], set()
@@ -146,7 +167,12 @@ def submit(jobs, step):
         for script, log in zip(scripts, logs):
             workers.append(start_worker(script, log, system, opts, threads, name))
         last = [time.time()] * len(groups)  # when each group last finished a job
+        beaten = time.time()
         while True:
+            if time.time() - beaten >= BEAT:
+                beaten = time.time()
+                with suppress(OSError):
+                    beat.write_text(f"{beaten}\n")
             running = [p.poll() is None for p in workers]
             for k, group in enumerate(groups):
                 for label, _, out in group:
@@ -179,6 +205,7 @@ def submit(jobs, step):
         signal.signal(signal.SIGINT, old[0])
         signal.signal(signal.SIGTERM, old[1])
         stop.unlink(missing_ok=True)
+        beat.unlink(missing_ok=True)
         for script, log in zip(scripts, logs):
             script.unlink(missing_ok=True)
             if log.exists() and not log.stat().st_size:

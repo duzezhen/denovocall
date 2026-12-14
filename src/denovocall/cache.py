@@ -41,7 +41,7 @@ class RunCache:
             if not isinstance(data, dict) or data.get("format") != 1 or not isinstance(data.get("entries"), dict):
                 raise ValueError(f"Unrecognized {self.path}; use a new --out")
             self.entries = data["entries"]
-        elif any(p.is_dir() and any(p.iterdir()) for p in (out / d for d in ("01-windows", "02-reads", "03-evidence"))):
+        elif any(p.is_dir() and any(p.iterdir()) for p in (out / d for d in ("01-placement", "02-reads", "03-evidence"))):
             raise ValueError(f"{out} contains cached trio data without cache.json. Use a new --out; "
                              "supply existing BAMs with the BAM options to reuse those alignments.")
 

@@ -16,9 +16,9 @@ from denovocall.cli import build_parser
 options = {flag for action in build_parser()._actions for flag in action.option_strings}
 assert set(sys.argv[1:]) == options, options.symmetric_difference(sys.argv[1:])
 PY
-    COMP_WORDS=(denovocall --offspring-hifi-r)
+    COMP_WORDS=(denovocall --offspring-hifi-b)
     _denovocall_complete
-    [[ ${COMPREPLY[*]} == --offspring-hifi-ref-bam ]]
+    [[ ${COMPREPLY[*]} == --offspring-hifi-bam ]]
 )
 
 python - <<'PY'
@@ -71,7 +71,7 @@ mv trio/06-results/report.html initial-report.html
 denovocall-report trio
 test -s trio/06-results/report.html
 
-# Reuse trio evidence, filter the allele with a panel, then validate it on both offspring targets.
+# Reuse trio evidence, filter the allele with a panel, then validate it in the offspring.
 file_state() {
     python -c 'import os, sys; print([(s.st_ino, s.st_mtime_ns) for s in map(os.stat, sys.argv[1:])])' "$@"
 }
@@ -81,16 +81,14 @@ cp offspring.1.fa "$folder/hifi.diploid.fa"
 offspring=(--offspring offspring "$folder/hifi.diploid.fa" offspring.2.fa)
 denovocall "${trio[@]}" --panel child.1.fa "${offspring[@]}" --offspring-hifi offspring offspring.fq
 cmp offspring.1.fa "$folder/hifi.diploid.fa"
-native=$folder/hifi.diploid.bam
-ref=$folder/hifi.reference.bam
-test -s "$native"
-test -s "$ref"
+bam=$folder/hifi.diploid.bam
+test -s "$bam"
 cp trio/06-results/transmission.tsv raw.tsv
-explicit=(--offspring-hifi-bam offspring "$native" --offspring-hifi-ref-bam offspring "$ref")
-bams_before=$(file_state "$native" "$ref")
+explicit=(--offspring-hifi-bam offspring "$bam")
+bams_before=$(file_state "$bam")
 denovocall "${trio[@]}" --panel child.1.fa "${offspring[@]}" "${explicit[@]}"
 denovocall "${trio[@]}" --panel child.1.fa "${offspring[@]}" --offspring-hifi offspring offspring.fq
-test "$(file_state "$native" "$ref")" = "$bams_before"
+test "$(file_state "$bam")" = "$bams_before"
 cmp raw.tsv trio/06-results/transmission.tsv
 python - <<'PYTHON'
 from pathlib import Path
@@ -99,16 +97,9 @@ from denovocall.tsv import read_table
 folder = Path("trio/06-results")
 row, = read_table(folder / "transmission.tsv")[2]
 assert row["filter"] == "panel_shared" and row["status"] == "transmitted", row
-assert row["reads"] == row["reference_reads"] == row["diploid_reads"] == "6/12", row
-assert row["reference_status"] == row["diploid_status"] == "carrier", row
+assert (row["reads"], row["reads_status"]) == ("6/12", "carrier"), row
 assert f'id="{row["id"]}"' in (folder / "report.html").read_text()
 PYTHON
-
-cp trio/02-reads/father/hifi.reference.bam "$ref"
-cp trio/02-reads/father/hifi.reference.bam.csi "$ref.csi"
-denovocall "${trio[@]}" --panel child.1.fa "${offspring[@]}" "${explicit[@]}"
-denovocall "${trio[@]}" --panel child.1.fa "${offspring[@]}" --offspring-hifi offspring offspring.fq
-cmp raw.tsv trio/06-results/transmission.tsv
 
 # Separate assemblies may use the same contig names when no diploid BAM is needed.
 sed '1s/^>.*/>offspring1/' offspring.2.fa > shared.2.fa
@@ -118,29 +109,21 @@ from pathlib import Path
 from denovocall.tsv import read_table
 
 row, = read_table(Path("trio/06-results/transmission.tsv"))[2]
-assert (row["haplotypes"], row["diploid_reads"], row["status"]) == ("1|0", ".", "transmitted"), row
+assert (row["haplotypes"], row["reads"], row["status"]) == ("1|0", ".", "transmitted"), row
 PYTHON
 
-# A divergent child flank must not hide a candidate allele in reference-aligned reads.
+# Reference alleles at the placed interval, and truth matches that prefer PASS rows.
 python - <<'PYTHON'
 from pathlib import Path
 import pysam
 from denovocall.projection import lift_reference_alleles
-from denovocall.transmission import candidate_sites, genotype
 from denovocall.truth import match_truth
 from denovocall.tsv import read_table
 
-source = Path("child.1.fa").read_text().splitlines()[1]
-sequence = list(source)
-for pos in range(1500, 2500, 3):
-    if pos != 2000:
-        sequence[pos] = {"A": "G", "G": "A", "C": "T", "T": "C"}[sequence[pos]]
-Path("divergent.fa").write_text(">child1\n" + "".join(sequence) + "\n")
 row = dict(id="site", h="0", ct="child1", pos="2000", alt="T", others="A",
            bubble_pos="2000", offset="0", bubble_ref="T", bubble_alt="T",
            chrom="chr1", start="2000", end="2001", strand="+")
-bam = Path("trio/05-offspring/offspring/hifi.reference.bam")
-with pysam.FastaFile("divergent.fa") as child, pysam.FastaFile("reference.fa") as ref, pysam.AlignmentFile(bam) as reads:
+with pysam.FastaFile("reference.fa") as ref:
     for strand, allele in (("+", "A"), ("-", "T")):
         placed = lift_reference_alleles(dict(row, strand=strand, alt=allele), ref)
         assert placed == (("chr1", 2001, "A", "A"), "reference_has_new_allele"), placed
@@ -153,9 +136,6 @@ with pysam.FastaFile("divergent.fa") as child, pysam.FastaFile("reference.fa") a
     assert placed == (("chr1", 1, whole, "-"), "reference_contig_edge"), placed
     assert lift_reference_alleles(dict(edge, others="A"), ref) == (placed[0], "reference_third_allele")
     assert lift_reference_alleles(dict(row, chrom=""), ref) == (None, "no_reference_placement")
-    _, sites = candidate_sites([row], {("child", 0): child, ("reference", 0): ref})
-    evidence = genotype(sites["site"], "site", [], {"reference": [("hifi", reads)], "native": []})
-    assert evidence["reference_reads"] == "6/12" and evidence["status"] == "transmitted", evidence
 
     truth = Path("truth.vcf")
     truth.write_text("##fileformat=VCFv4.2\n##contig=<ID=chr1,length=4001>\n"
@@ -225,7 +205,42 @@ python - <<'PY'
 import sqlite3
 from denovocall.tsv import read_table
 
-with sqlite3.connect("trio/01-windows/placements.sqlite") as db:
+with sqlite3.connect("trio/01-placement/strict.sqlite") as db:
     assert db.execute("SELECT count(*) FROM windows").fetchone() == (0,)
 assert not read_table("trio/03-evidence/evidence.tsv")[2]
+PY
+
+# Placement of PAF lines and the parent checks, without minimap2.
+python - <<'PY'
+from denovocall.evidence import decide_status
+from denovocall.placement import RELAXED, STRICT, place_query
+
+def paf(contig, ts, mapq=60, de=0):
+    return ["q", "2001", "0", "2001", "+", contig, "100000", str(ts), str(ts+2001), "2001", "2001", str(mapq),
+            f"de:f:{de}", "cs:Z::2001"]
+
+site = [("s", 1000, 1001)]
+placed = [(p.contig, p.start, p.end) for _, p, _ in place_query([paf("a", 500)], site, STRICT)]
+assert placed == [("a", 1500, 1501)], placed
+assert not list(place_query([paf("a", 500), paf("b", 900)], site, STRICT))
+assert not list(place_query([paf("a", 500, mapq=20)], site, STRICT))
+copies = list(place_query([paf("a", 500), paf("b", 900, mapq=0, de=.2)], site, RELAXED))
+assert [p.contig for _, p, _ in copies] == ["a", "b"] and not any(p.saturated for _, p, _ in copies), copies
+assert all(p.saturated for _, p, _ in place_query([paf("a", 500)] * 101, site, RELAXED))
+
+row = {"class": "SNV", "parent_shared": 0, "contexts": 4, "child_v": 6, "child_r": 6, "h1_v": 6, "h1_r": 0,
+       "h2_v": 0, "h2_r": 6, "h1_positive": 1, "h2_positive": 0, "four_counter": 1}
+for p in ("father", "mother"):
+    row.update({f"{p}_{k}": 0 for k in ("v", "v_mq30", "copy_v", "copy_v_mq30", "saturated", "missing")})
+    row.update({f"{p}_r": 20, f"{p}_r_mq30": 20, f"{p}_placed": 2})
+
+def status(**change):
+    return decide_status({**row, **change}, child_min=3, vaf=.2, parent_min=4)
+
+assert status() == "PASS"
+assert status(father_copy_v=1) == "PASS"
+assert status(father_copy_v=2) == "father_candidate_reads"
+assert status(mother_copy_v=5) == "inherited_reads"
+assert status(father_saturated=1, father_placed=0) == "father_saturated"
+assert status(mother_copy_v=1, **{"class": "indel"}) == "mother_indel_evidence"
 PY

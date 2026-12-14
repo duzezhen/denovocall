@@ -15,31 +15,30 @@ import pysam
 
 from .cache import file_stamp, open_cache
 from .candidates import ROLES, extract_variants
-from .evidence import (DEFAULTS, STATUS_NOTES, STATUSES, fetch_context, filter_evidence, list_evidence_fields, parse_variant)
+from .evidence import DEFAULTS, STATUS_NOTES, STATUSES, filter_evidence, list_evidence_fields, needs_reads, ont_roles
 from .logger import log, log_end, log_item, log_items, log_step
-from .mapping import PLATFORMS, TOOLS, Reads, choose_technology, open_fasta, plan_bams, set_tools, submit_alignments
-from .population import PANEL_FLANK, read_panel, screen_panel
+from .mapping import PLATFORMS, TOOLS, Reads, choose_technology, open_fasta, plan_bam, set_tools, submit_alignments
+from .placement import RELAXED, STRICT, load_windows
+from .population import read_panel, screen_panel
 from .program import DATE, DESCRIPTION, NAME, NOTE, VERSION
-from .projection import event_key, lift_reference_alleles, map_windows
+from .projection import event_key, lift_reference_alleles
 from .report import write_report
-from .score import scoring_files, score_candidates
-from .submit import SCHEDULERS, configure
+from .score import (find_copies, list_read_regions, merge_evidence, place_candidates, read_rows, score_assembly_chunks,
+                    score_read_chunks, scoring_files, write_chunks)
+from .submit import SCHEDULERS, configure, threads
 from .transmission import Offspring, assess_transmission
 from .truth import match_truth
 from .tsv import write_table
 
-# --ROLE-PLATFORM{suffix}: the Reads field (fastq, or the target of a BAM) it gives, its file and its help
+# --ROLE-PLATFORM{suffix}: the Reads field it gives, its file and its help
 READ_OPTIONS = {"": ("fastq", "FQ", "{platform} reads used to build missing BAMs"),
-                "-bam": ("native", "BAM", "{platform} BAM on the {role}'s diploid genome"),
-                "-ref-bam": ("reference", "BAM", "{platform} BAM on the reference")}
+                "-bam": ("bam", "BAM", "{platform} BAM on the {role}'s diploid genome")}
 OFFSPRING_OPTIONS = {  # Offspring field: option, files after NAME, help
     "fastas": ("--offspring", ("H1", "H2"), "haplotype FASTAs"),
     "hifi": ("--offspring-hifi", ("FQ",), "HiFi reads for missing alignments"),
     "hifi_bam": ("--offspring-hifi-bam", ("BAM",), "HiFi BAM on the offspring's diploid genome"),
-    "hifi_ref_bam": ("--offspring-hifi-ref-bam", ("BAM",), "HiFi BAM on the reference"),
     "ont": ("--offspring-ont", ("FQ",), "ONT reads for missing alignments"),
     "ont_bam": ("--offspring-ont-bam", ("BAM",), "ONT BAM on the offspring's diploid genome"),
-    "ont_ref_bam": ("--offspring-ont-ref-bam", ("BAM",), "ONT BAM on the reference"),
 }
 CALL_FIELDS = ["chrom", "pos", "id", "ref", "alt", "type", "filter", "origin", *ROLES]  # then panel, if given
 SITE_FIELDS = ["child_site", "child_change"]
@@ -71,7 +70,7 @@ CALL_NOTES = {
     "filter reference_third_allele": "the reference has a third allele, neither the new nor an other allele",
     "filter reference_contig_edge": "indel at a contig end of the reference",
     "origin": "parent who gave the child the haplotype with the new allele (unknown if both or not known)",
-    "child father mother": "reads with the new allele / informative reads (with the new or an other allele)",
+    "child father mother": "reads with the new allele / informative reads (with the new or an other allele) at the placed site",
     "panel": "panel haplotypes with the new allele / spanning the site",
     "child_site": "contig:pos (1-based) on the child haplotype of the id",
     "child_change": "other alleles > new allele, on the child contig's strand (- is an empty allele)",
@@ -190,13 +189,13 @@ def split_chemistry(values, who, p):
 
 
 def name_read_options(role, platform):
-    """Return {Reads field or BAM target: option} of ROLE's reads on PLATFORM."""
+    """Return {Reads field: option} of ROLE's reads on PLATFORM."""
     return {field: f"--{role}-{platform}{suffix}" for suffix, (field, _, _) in READ_OPTIONS.items()}
 
 
 def list_read_files(options, reads):
     """Return the (option, file) pairs of the files given in READS, in option order; OPTIONS as name_read_options."""
-    return [(options[k], f) for k, f in {"fastq": reads.fastq, **reads.bam}.items() if f]
+    return [(options[k], f) for k, f in (("fastq", reads.fastq), ("bam", reads.bam)) if f]
 
 
 def collect_reads(a, p):
@@ -210,13 +209,13 @@ def collect_reads(a, p):
     for role in ROLES:
         reads[role] = {}
         for platform in PLATFORMS:
-            fastq, native, reference = (files.get((role, platform, f)) for f, _, _ in READ_OPTIONS.values())
-            if not (fastq or native or reference):
+            fastq, bam = (files.get((role, platform, f)) for f, _, _ in READ_OPTIONS.values())
+            if not (fastq or bam):
                 continue
             chemistry = None
             if platform == "ont":
-                (fastq, native, reference), chemistry = split_chemistry([fastq, native, reference], f"{role} {a.names[role]}", p)
-            reads[role][platform] = Reads(fastq, {"native": native, "reference": reference}, chemistry)
+                (fastq, bam), chemistry = split_chemistry([fastq, bam], f"{role} {a.names[role]}", p)
+            reads[role][platform] = Reads(fastq, bam, chemistry)
         if not reads[role]:
             p.error(f"the {role} needs reads: give --{role}-hifi FQ or a HiFi BAM (see -H for advanced options)")
     return reads
@@ -234,10 +233,10 @@ def collect_offspring(a, p):
     for name, o in sorted(given.items()):
         if "/" in name or name in {"", ".", "..", *a.names.values()}:
             p.error(f"offspring name {name!r} must be a plain name that differs from the trio's")
-        if (o["hifi_bam"] or o["ont_bam"]) and not o["fastas"]:
-            p.error(f"a diploid BAM for {name} needs --offspring {name} H1 H2")
-        files, o["ont_chemistry"] = split_chemistry([o["ont"], o["ont_bam"], o["ont_ref_bam"]], f"offspring {name}", p)
-        o["ont"], o["ont_bam"], o["ont_ref_bam"] = files
+        if not o["fastas"]:
+            p.error(f"offspring {name} needs its haplotypes: --offspring {name} H1 H2")
+        files, o["ont_chemistry"] = split_chemistry([o["ont"], o["ont_bam"]], f"offspring {name}", p)
+        o["ont"], o["ont_bam"] = files
         offspring[name] = Offspring(**o)
     return offspring
 
@@ -249,7 +248,7 @@ def list_inputs(a):
     files += [(f"--{r}", path) for r in ROLES for path in a.assemblies[r]]
     files += [x for r in ROLES for platform, reads in a.reads[r].items() for x in list_read_files(name_read_options(r, platform), reads)]
     for name, o in a.offspring.items():
-        files += [(f"--offspring {name}", path) for path in o.fastas or ()]
+        files += [(f"--offspring {name}", path) for path in o.fastas]
         files += [(f"{OFFSPRING_OPTIONS[k][0]} {name}", getattr(o, k)) for k in OFFSPRING_OPTIONS if k != "fastas"]
     return [(option, path) for option, path in files if path]
 
@@ -266,20 +265,21 @@ def open_assemblies(assemblies, reference, inputs, stack, cache):
     return fas, paths
 
 
-def prepare_bams(reads, names, fas, paths, folder, cache):
-    reference = ((paths["reference", 0],), dict(zip(fas["reference", 0].references, fas["reference", 0].lengths)))
+def prepare_bams(reads, names, fas, paths, folder, regions, cache):
+    """Return {(role, technology): (BAM, index)} on each person's diploid genome, aligning the reads at REGIONS
+    ({role: intervals}) where no BAM is given."""
     bams, jobs, checks = {}, [], []
     for role, platforms in reads.items():
         haps = (fas[role, 0], fas[role, 1])
-        native = {c: n for fa in haps for c, n in zip(fa.references, fa.lengths)}
-        if len(native) != len(haps[0].references) + len(haps[1].references):
+        contigs = {c: n for fa in haps for c, n in zip(fa.references, fa.lengths)}
+        if len(contigs) != len(haps[0].references) + len(haps[1].references):
             raise ValueError(f"--{role}: H1 and H2 share contig names")
-        targets = {"native": ((paths[role, 0], paths[role, 1]), native), "reference": reference}
         for platform, r in platforms.items():
             options = name_read_options(role, platform)
             technology = choose_technology(f"{role} {names[role]}", platform, r.chemistry, list_read_files(options, r))
-            planned, more_jobs, more_checks = plan_bams(role, platform, technology, r, options, folder / role, targets, cache)
-            bams.update(((role, technology, t), bam) for t, bam in planned.items())
+            bam, more_jobs, more_checks = plan_bam(role, platform, technology, r, options, folder / role,
+                                                   (paths[role, 0], paths[role, 1]), contigs, regions.get(role, []), cache)
+            bams[role, technology] = bam
             jobs += more_jobs
             checks += more_checks
     if not jobs:
@@ -362,10 +362,12 @@ def write_calls(outdir, rows, with_panel, reference):
 
 
 def trio_signatures(a):
-    """Bump the respective revision when window placement or evidence scoring changes."""
-    windows = dict(revision=1, samples=a.names, vcf=[file_stamp(p) for p in a.vcf], reference=file_stamp(a.reference),
-                   assemblies={r: [file_stamp(p) for p in haps] for r, haps in a.assemblies.items()},
-                   minimap2=file_stamp(TOOLS["minimap2"]))
+    """Return the inputs of placement and of the evidence, and what the query sequences (window and site names)
+    stand for; bump the respective revision when placement, evidence scoring or the queries change."""
+    placement = dict(revision=3, samples=a.names, vcf=[file_stamp(p) for p in a.vcf], reference=file_stamp(a.reference),
+                     assemblies={r: [file_stamp(p) for p in haps] for r, haps in a.assemblies.items()},
+                     minimap2=file_stamp(TOOLS["minimap2"]),
+                     params=[[p.name, p.flank, list(p.options), p.min_mapq, p.min_identity, p.span] for p in (STRICT, RELAXED)])
     reads = {}
     for role, platforms in a.reads.items():
         for platform, inputs in platforms.items():
@@ -373,7 +375,9 @@ def trio_signatures(a):
             reads.update((option, file_stamp(path)) for option, path in list_read_files(options, inputs))
             if inputs.chemistry:
                 reads[f"{role}_ont_chemistry"] = inputs.chemistry
-    return windows, dict(revision=1, windows=windows, reads=reads, samtools=file_stamp(TOOLS["samtools"]))
+    query_source = dict(revision=1, samples=a.names, vcf=placement["vcf"], child=placement["assemblies"]["child"],
+                        flanks=[STRICT.flank, RELAXED.flank])
+    return placement, dict(revision=4, placement=placement, reads=reads, samtools=file_stamp(TOOLS["samtools"])), query_source
 
 
 def main():
@@ -384,14 +388,14 @@ def main():
     log(f"Command: {command}")
     log(f"Output: {a.out}")
     # numbered in the order of the steps; each is made when a step first writes to it
-    inputs, windows, reads_dir = (a.out / d for d in ("00-inputs", "01-windows", "02-reads"))
+    inputs, placement_dir, reads_dir = (a.out / d for d in ("00-inputs", "01-placement", "02-reads"))
     evidence_dir, panel_dir, offspring_dir, results = (a.out / d for d in ("03-evidence", "04-panel", "05-offspring", "06-results"))
     evidence = evidence_dir / "evidence.tsv"
     with ExitStack() as stack:
         cache = stack.enter_context(open_cache(a.out, a.input_paths))
         result_names = ("calls.tsv", "calls.vcf.gz", "steps.tsv", "report.html", "truth.tsv", "transmission.tsv")
         cache.check_writes(results / (name + ext) for name in result_names for ext in ("", ".tmp"))
-        window_inputs, evidence_inputs = trio_signatures(a)
+        placement_inputs, evidence_inputs, query_source = trio_signatures(a)
         fas, fasta_paths = open_assemblies(a.assemblies, a.reference, inputs, stack, cache)
         cache.bind("03-evidence", evidence_inputs, [evidence, *scoring_files(evidence_dir)])
         if evidence.exists():
@@ -402,26 +406,39 @@ def main():
             log_item(f"Evidence: {evidence}")
         else:
             cache.check_writes([Path(f"{evidence}.tmp"), *scoring_files(evidence_dir)])
-            windows.mkdir(exist_ok=True)
-            db = windows / "placements.sqlite"
-            log_step("Aligning bubble windows to the trio assemblies and the reference")
-            map_windows(a.vcf, fas, a.names, fasta_paths, db, cache, window_inputs)
-            log_step("Preparing read alignments")
-            bams = prepare_bams(a.reads, a.names, fas, fasta_paths, reads_dir, cache)
-            log_step("Finding candidate variants and counting their support")
+            placement_dir.mkdir(exist_ok=True)
+            evidence_dir.mkdir(exist_ok=True)
+            log_step("Finding candidate variants")
             skipped = Counter()
-            score_candidates(extract_variants(a.vcf, fas, a.names, skipped), skipped, fasta_paths, bams, db, evidence)
+            chunks, n = write_chunks(extract_variants(a.vcf, fas, a.names, skipped), evidence_dir)
+            log_items([("Candidate variants", n), ("Chunks of them, one job each", len(chunks)), *((f"Skipped, {k}", v) for k, v in skipped.items())])
+            log_step("Placing the candidates on the child's other haplotype, the parents and the reference (strict)")
+            strict = place_candidates(chunks, fas, fasta_paths, placement_dir, cache, placement_inputs)
+            log_step("Reading the trio assemblies at the candidates")
+            assemblies = score_assembly_chunks(chunks, fasta_paths, strict, evidence_dir, threads())
+            left = [r for r in read_rows(assemblies) if needs_reads(r)]
+            log_items([("Candidates", n), ("A parent's assembly has the new allele, or too close to a contig end", n - len(left)), ("Left", len(left))])
+            log_step("Looking for other copies of the candidates left in the parents' haplotypes (relaxed)")
+            relaxed = find_copies(left, fas, fasta_paths, placement_dir, cache, placement_inputs)
+            log_step("Preparing read alignments")
+            regions = list_read_regions(left, fas, strict, relaxed)
+            bams = prepare_bams(a.reads, a.names, fas, fasta_paths, reads_dir, regions, cache)
+            log_step("Counting the reads of the candidates left")
+            scored = score_read_chunks(left, fasta_paths, bams, strict, relaxed, evidence_dir, threads())
+            merge_evidence(assemblies, scored, evidence, list_evidence_fields(ont_roles(bams)))
         cache.remove(scoring_files(evidence_dir), keep_inputs=True)
 
         log_step(f"Applying the trio filters (child >= {a.child_min} new-allele reads, >= {a.vaf * 100:g}% of informative; parents >= {a.parent_min} other-allele reads)")
         passing, statuses = filter_evidence(evidence, a.child_min, a.vaf, a.parent_min)
         cache.note("filters", {key: getattr(a, key) for key in DEFAULTS})
         log_items([("Candidates", statuses.total()), ("Passing the trio filters", len(passing)), *((f"Failing, {k}", v) for k, v in statuses.most_common() if k != "PASS")])
+        windows = None
+        if a.panel or a.offspring:
+            windows = load_windows(placement_dir / "strict.sqlite", [r["id"] for r in passing], fas)
         panel = None
         if a.panel:
             log_step(f"Looking for the new alleles in {len(a.panel)} panel haplotypes (unrelated people)")
-            contexts = {r["id"]: fetch_context(parse_variant(r), fas, PANEL_FLANK) for r in passing}
-            panel = screen_panel(passing, contexts, a.panel, panel_dir, cache)
+            panel = screen_panel(passing, fas, *windows, a.panel, panel_dir, cache, query_source)
             log_items([("Candidates seen in the panel", sum(1 for s, _ in panel.values() if s))])
         else:
             log_step("Skipping the population filter (no --panel)")
@@ -443,7 +460,7 @@ def main():
                 found, total = match_truth(rows, a.truth, fas["reference", 0], results)
                 log_items([("Truth alleles called (PASS)", f"{found}/{total}")])
             if a.offspring:
-                statuses = assess_transmission(rows, passing, a.offspring, fas, fasta_paths["reference", 0], offspring_dir, results, cache)
+                statuses = assess_transmission(rows, passing, a.offspring, fas, windows, offspring_dir, results, cache, query_source)
                 w = len(str(len(rows)))
                 log_items((name, f"{c['transmitted']:{w}} transmitted, {c['not_transmitted']:{w}} not transmitted, {c['uncertain']:{w}} uncertain") for name, c in statuses.items())
                 log_item("Details in transmission.tsv")

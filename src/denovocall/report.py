@@ -319,7 +319,7 @@ def format_offspring(row):
     nothing (none, or no informative read) or the status is uncertain."""
     if row is None:
         return '<td class="dim">.</td>'
-    status, reads, haplotypes = row["status"], row.get("reads", "."), row.get("haplotypes", ".")
+    status, reads, haplotypes = row["status"], row["reads"], row["haplotypes"]
     weak = reads == "." or reads.endswith("/0") or status == "uncertain"
     text = escape(reads) if reads != "." or haplotypes == "." else ""
     if weak and haplotypes != ".":
@@ -328,13 +328,8 @@ def format_offspring(row):
     assembly = " · ".join(f"H{i} {allele[h]}" for i, h in enumerate(haplotypes.split("|"), 1))
     lines = ["Assembly: " + (assembly if "|" in haplotypes else "not assessed")]
     if reads != ".":
-        label = "Unique reads" if "diploid_reads" in row else "Reads"
-        lines.append(f"{label}: {reads} support the candidate")
-    for target, label in (("diploid", "Diploid BAM"), ("reference", "Reference BAM")):
-        if target + "_reads" in row:
-            value = row[target + "_reads"]
-            evidence = f"{value} ({row[target + '_status']})" if value != "." else "not assessed"
-            lines.append(f"{label}: {evidence}")
+        lines.append(f"Reads: {reads} support the candidate ({row['reads_status']})")
+    lines.append(f"Copies H1|H2: {row['copies']}" + (" · paralog with the candidate allele" if row["paralog"] == "v" else ""))
     more = attribute("data-k", f"{TRANSMISSION.index(status)} {reads}")
     more += "" if weak else attribute("data-h", haplotypes)
     return format_mark(status, text, "\n".join(lines), more)

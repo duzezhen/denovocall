@@ -48,7 +48,7 @@ denovocall --out trio --reference GRCh38.fa \
   --mother NA12890 NA12890.h1.fa NA12890.h2.fa --mother-hifi NA12890.fq.gz
 ```
 
-To reuse coordinate-sorted BAMs, replace `--child-hifi NA12877.fq.gz` with `--child-hifi-bam NA12877.diploid.bam --child-hifi-ref-bam NA12877.GRCh38.bam`. The first is on the child's two haplotypes, the second on the reference. Each parent has equivalent options.
+To reuse a coordinate-sorted BAM, replace `--child-hifi NA12877.fq.gz` with `--child-hifi-bam NA12877.diploid.bam`, aligned to the child's two haplotypes. Each parent has the equivalent option.
 
 For an HPRC panel, add `--panel hprc_panel.txt` with one haplotype FASTA path per line.
 
@@ -60,7 +60,7 @@ Rerun with the same `--out`. denovocall tracks input files and filter thresholds
 
 On a cluster, use a shared filesystem that supports POSIX file locks across nodes. If a previous job is still writing to the output directory, wait for it to finish before resuming.
 
-For runs made before `cache.json`, choose a new output directory. You can supply the old BAMs using the BAM options above.
+For runs made by an earlier version, choose a new output directory. You can supply the old BAMs using the BAM options above.
 
 ```{toctree}
 :hidden:

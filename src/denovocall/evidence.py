@@ -1,4 +1,9 @@
-"""Score candidate and counterallele support in trio assemblies and HiFi or ONT reads."""
+"""Score candidate and counterallele support in trio assemblies and HiFi or ONT reads.
+
+score_assemblies reads the alleles of the trio assemblies at the STRICT placements; a candidate whose parent
+has the new allele stops there. score_reads counts the reads of each person at the STRICT placements and, for
+the parents, the new-allele reads at RELAXED copies of the site (see placement.py).
+"""
 from collections import Counter
 import csv
 import math
@@ -7,7 +12,7 @@ import edlib
 
 from .candidates import PARENTS, ROLES
 from .mapping import DUPLICATE, SECONDARY, SUPPLEMENTARY, UNMAPPED
-from .projection import revcomp
+from .liftover import revcomp
 
 # (flank, anchor) pairs tried in order: the allele plus FLANK bases on each side is
 # compared between the two ANCHOR sequences that delimit it in a read.
@@ -26,17 +31,22 @@ MIN_LOG_BF = 2          # log10 Bayes factor of a real allele over 1% sequencing
 STRONG_CHILD = 5        # child candidate reads that stand without a positive haplotype
 HAP_READS, HAP_DEPTH, HAP_FRACTION = 3, 5, .7  # indel support within one child haplotype
 STRAY_FRACTION = .05    # one stray parental read tolerated for SNVs at high depth
-RESCUE_CHILD = 2        # child candidate reads that trigger read recruitment on the reference
 DEFAULTS = dict(child_min=3, vaf=.2, parent_min=4)  # final trio thresholds
 
-COUNT_SUFFIXES = ("v", "r", "v_mq30", "r_mq30", "u", "reference_v", "reference_r")  # read counts of each person
+# read counts of each person at the strict placements; a parent's copy_v (copy_v_mq30) counts the molecules with the
+# new allele (at MAPQ >= 30) seen only at relaxed copies of the site, missing its haplotypes with neither a strict
+# nor a relaxed placement (the site is absent from that assembly, so the haplotype's reads align elsewhere), and
+# saturated its haplotypes where the relaxed copies reached minimap2's -N limit (copies, and their reads, may be missing)
+COUNT_SUFFIXES = ("v", "r", "v_mq30", "r_mq30", "u")
+PARENT_SUFFIXES = ("copy_v", "copy_v_mq30", "missing", "saturated")
 VARIANT_FIELDS = ["id", "h", "ct", "pos", "ref", "alt", "others", "mt", "child_carriers", "origin",
                   "bubble_pos", "bubble_ref", "bubble_alt", "offset", "chrom", "start", "end", "strand"]
-SCORE_FIELDS = ["class", "contexts", "reference_used", "parent_shared", "four_counter",
-                "h1_positive", "h2_positive", "h1_v", "h1_r", "h2_v", "h2_r",
-                *(f"{role}_{suffix}" for role in ROLES for suffix in ("placed", *COUNT_SUFFIXES, "depth", "vaf")),
-                "status"]
-EVIDENCE_FIELDS = VARIANT_FIELDS + SCORE_FIELDS
+ASSEMBLY_FIELDS = VARIANT_FIELDS + ["class", "contexts", "parent_shared", "four_counter", "h1_positive", "h2_positive",
+                                    *(f"{role}_placed" for role in ROLES)]
+READ_FIELDS = ["h1_v", "h1_r", "h2_v", "h2_r",
+               *(f"{role}_{suffix}" for role in ROLES
+                 for suffix in (*COUNT_SUFFIXES, *(PARENT_SUFFIXES if role in PARENTS else ()), "depth", "vaf"))]
+EVIDENCE_FIELDS = ASSEMBLY_FIELDS + READ_FIELDS + ["status"]
 
 
 def fetch_context(c, fas, flank):
@@ -146,21 +156,29 @@ STATUS_NOTES = {  # the statuses of decide_status, which returns the first a can
     # each is "WHO: why (thresholds)", WHO being whose data fails: child, parents, or ROLE
     "parent_assembly_shared": "parents: a parent's assembly has the new allele",
     "no_context": f"child: too close to a contig end (needs >= {min(map(sum, CONTEXTS))} bp each side)",
-    "inherited_reads": f"parents: a parent's reads show the new allele (>= {INHERITED_READS} reads, "
-                       f">= {INHERITED_FRACTION:.0%} of informative, in all reads or MAPQ >= 30 only)",
     "child_support": "child: too few new-allele reads (needs >= {child_min} reads, >= {vaf} of informative)",
     "child_haplotype": f"child: weak on a haplotype (SNV: >= {10 ** MIN_LOG_BF:g}x likelier than error over all "
                        f"reads, with a child assembly or >= {STRONG_CHILD} reads, or over >= {{child_min}} reads on a "
                        f"haplotype with it; indel: >= {HAP_READS} of >= {HAP_DEPTH} reads on a haplotype with it, "
                        f">= {HAP_FRACTION:.0%})",
-    "ROLE_depth": "ROLE: too few other-allele reads to rule it out (needs >= {parent_min})",
-    "ROLE_placement": "ROLE: SNV site not found (on neither haplotype; no reads aligned to the reference used)",
-    "ROLE_candidate_reads": f"ROLE: new allele in the parent's reads (SNV: 1 read tolerated if <= "
-                            f"{STRAY_FRACTION:.0%} of informative and all 4 parent assemblies have an other allele)",
-    "ROLE_indel_evidence": "ROLE: indel not ruled out (needs 0 new-allele reads, and an other allele in all 4 "
-                           "parent assemblies or in >= {parent_min} reads aligned to the reference)",
+    "inherited_reads": f"parents: a parent's reads show the new allele (>= {INHERITED_READS} reads, "
+                       f">= {INHERITED_FRACTION:.0%} of informative, in all reads (new-allele reads at other copies of "
+                       f"the site included) or MAPQ >= 30 only)",
+    "ROLE_saturated": "ROLE: copies of the site on a haplotype reach minimap2's -N limit, so copies and their reads may be missing",
+    "ROLE_placement": "ROLE: site not placed on either haplotype",
+    "ROLE_depth": "ROLE: too few other-allele reads at the placed site to rule it out (needs >= {parent_min})",
+    "ROLE_candidate_reads": f"ROLE: new allele in the parent's reads, at the site or another copy (SNV: 1 read "
+                            f"tolerated if <= {STRAY_FRACTION:.0%} of informative and all 4 parent assemblies have an "
+                            f"other allele)",
+    "ROLE_indel_evidence": "ROLE: indel not ruled out (needs 0 new-allele reads, at the site or another copy, and an "
+                           "other allele in all 4 parent assemblies or the site placed on both of the parent's haplotypes, "
+                           "a haplotype whose assembly lacks the site entirely counting as placed)",
 }  # ROLE is father, then mother
 STATUSES = [*(k for k in STATUS_NOTES if not k.startswith("ROLE")), *(k.replace("ROLE", p) for p in PARENTS for k in STATUS_NOTES if k.startswith("ROLE"))]
+
+
+def is_inherited(v, r):
+    return v >= INHERITED_READS and v >= INHERITED_FRACTION * (v+r)
 
 
 def decide_status(row, child_min, vaf, parent_min):
@@ -172,12 +190,6 @@ def decide_status(row, child_min, vaf, parent_min):
         return "parent_assembly_shared"
     if not num("contexts"):
         return "no_context"
-    for role in PARENTS:
-        for suffix in ("", "_mq30"):
-            v, r = num(role + "_v" + suffix), num(role + "_r" + suffix)
-            if v >= INHERITED_READS and v >= INHERITED_FRACTION * (v+r):
-                return "inherited_reads"
-
     v, r = num("child_v"), num("child_r")
     if v < child_min or v < (v+r)*vaf:
         return "child_support"
@@ -193,16 +205,21 @@ def decide_status(row, child_min, vaf, parent_min):
     if not child_ok:
         return "child_haplotype"
     for role in PARENTS:
-        v, r = num(role+"_v"), num(role+"_r")
+        if (is_inherited(num(role+"_v") + num(role+"_copy_v"), num(role+"_r"))
+                or is_inherited(num(role+"_v_mq30") + num(role+"_copy_v_mq30"), num(role+"_r_mq30"))):
+            return "inherited_reads"
+    for role in PARENTS:
+        if num(role+"_saturated"):
+            return role + "_saturated"
+        v, r = num(role+"_v") + num(role+"_copy_v"), num(role+"_r")
+        if not num(role+"_placed"):
+            return role + "_placement"
         if r < parent_min:
             return role + "_depth"
         if snv:
-            if not (num(role+"_placed") or num("reference_used")):
-                return role + "_placement"
             if v and not (num("four_counter") and v == 1 and v <= STRAY_FRACTION*(v+r)):
                 return role + "_candidate_reads"
-        elif v or not (num("four_counter") or (
-                num(role+"_reference_r") >= parent_min and not num(role+"_reference_v"))):
+        elif v or not (num("four_counter") or num(role+"_placed") + num(role+"_missing") == 2):
             return role + "_indel_evidence"
     return "PASS"
 
@@ -220,41 +237,41 @@ def list_unclear_technologies(alt, others):
     return ("r9", "r10") if any(alt and x and len(x) != len(alt) for x in others) else ("r9",)
 
 
-def recruit_reads(bam, interval, hap, reads, technology, reference=False):
-    """Add primary reads near INTERVAL, (contig, start, end), to READS, keyed by technology and read name
-    (one vote per molecule).
+def recruit_reads(bam, interval, hap, reads, technology, strict):
+    """Add primary reads near INTERVAL, (contig, start, end), on haplotype HAP to READS, keyed by technology and
+    read name (one vote per molecule; a read found again near another site is the same record).
 
-    Each value is [sequence, best MAPQ, native haplotype or None, seen on the reference, label].
+    Each value is [sequence, MAPQ, haplotype, label, seen at a strict placement (STRICT) rather than a copy].
     """
     contig, start, end = interval
     for read in bam.fetch(contig, max(0, start-READ_PAD), min(end+READ_PAD, bam.get_reference_length(contig))):
         if read.flag & SKIP_FLAGS or not read.query_sequence:
             continue
-        key, mq = (technology, read.query_name), read.mapping_quality
-        old = reads.get(key)
-        if old is None:
-            reads[key] = [read.query_sequence, mq, hap, reference, None]
-        elif reference:
-            old[1] = max(old[1], mq)
-            old[3] = True
-        elif mq > old[1]:
-            reads[key] = [read.query_sequence, mq, hap, False, None]
-        elif mq == old[1] and old[2] != hap:
-            old[2] = None
+        key = (technology, read.query_name)
+        if key in reads:
+            reads[key][4] |= strict
+        else:
+            reads[key] = [read.query_sequence, read.mapping_quality, hap, None, strict]
 
 
 def count_support(row, reads, contexts, unclear):
     """Classify recruited reads (once each) and store per-person counts in ROW; reads of an UNCLEAR
-    technology count as unclear."""
+    technology count as unclear. Only molecules seen at a strict placement count, except that a parent's
+    molecules with the new allele seen only at copies count as ROLE_copy_v."""
     for h in ("h1", "h2"):
         row[h+"_v"] = row[h+"_r"] = 0
     for role, molecules in reads.items():
-        for suffix in (*COUNT_SUFFIXES, "ont_v", "ont_r"):
+        for suffix in (*COUNT_SUFFIXES, "ont_v", "ont_r", *(("copy_v", "copy_v_mq30") if role in PARENTS else ())):
             row[role+"_"+suffix] = 0
         for (technology, _), record in molecules.items():
-            seq, mq, hap, in_reference, label = record
+            seq, mq, hap, label, strict = record
             if label is None:
-                label = record[4] = "u" if technology in unclear else classify_sequence(seq, contexts)
+                label = record[3] = "u" if technology in unclear else classify_sequence(seq, contexts)
+            if not strict:
+                if label == "v":
+                    row[role+"_copy_v"] += 1
+                    row[role+"_copy_v_mq30"] += mq >= 30
+                continue
             row[role+"_"+label] += 1
             if label == "u":
                 continue
@@ -262,38 +279,39 @@ def count_support(row, reads, contexts, unclear):
                 row[role+"_ont_"+label] += 1
             if mq >= 30:
                 row[role+"_"+label+"_mq30"] += 1
-            if in_reference:
-                row[role+"_reference_"+label] += 1
-            if role == "child" and hap is not None:
+            if role == "child":
                 row[f"h{hap+1}_{label}"] += 1
         v, r = row[role+"_v"], row[role+"_r"]
         row[role+"_depth"] = v+r
         row[role+"_vaf"] = v/(v+r) if v+r else "."
 
 
-def score_variant(c, loci, fas, bams):
-    """Return the evidence fields of one variant from assemblies first, then reads."""
+def variant_contexts(c, fas):
+    """Return the read contexts of a variant and the technologies unclear at it."""
     seq, start, end = fetch_context(c, fas, CONTEXT_FLANK)
-    contexts = build_contexts(seq, start, end, c["others"])
-    unclear = list_unclear_technologies(c["alt"], c["others"])
-    row = {"class": "SNV" if is_snv(c["alt"], c["others"]) else "indel", "contexts": len(contexts), "reference_used": 0}
+    return build_contexts(seq, start, end, c["others"]), list_unclear_technologies(c["alt"], c["others"])
 
-    # Assembly evidence. For a simple SNV the projected parental base decides sharing.
+
+def score_assemblies(c, loci, fas):
+    """Return the assembly fields of one variant; LOCI holds its strict placements {(role, h): Placement}."""
+    contexts, _ = variant_contexts(c, fas)
+    row = {"class": "SNV" if is_snv(c["alt"], c["others"]) else "indel", "contexts": len(contexts)}
+    # For a simple SNV the projected parental base decides sharing.
     assembly = {}
     if row["class"] == "SNV" and len(c["bubble_ref"]) == len(c["bubble_alt"]) == 1:
-        for (role, hap), (contig, lo, hi, strand) in loci.items():
-            if role in PARENTS and hi == lo + 1:
-                base = fas[role, hap].fetch(contig, lo, hi).upper()
-                if (base if strand == "+" else revcomp(base)) == c["alt"]:
+        for (role, hap), p in loci.items():
+            if role in PARENTS and p.end == p.start + 1:
+                base = fas[role, hap].fetch(p.contig, p.start, p.end).upper()
+                if (base if p.strand == "+" else revcomp(base)) == c["alt"]:
                     assembly[role, hap] = "v"
                     break
     fast_shared = bool(assembly)
     for role in ROLES:
         for h in (0, 1):
-            site = loci.get((role, h))
-            if fast_shared or site is None:
+            p = loci.get((role, h))
+            if fast_shared or p is None:
                 continue
-            segment, focus = fetch_segment(fas[role, h], *site[:3])
+            segment, focus = fetch_segment(fas[role, h], p.contig, p.start, p.end)
             assembly[role, h] = classify_sequence(segment, contexts, focus, role == "child")
         row[role+"_placed"] = sum((role, h) in loci for h in (0, 1))
     parents = [assembly.get((p, h)) for p in PARENTS for h in (0, 1)]
@@ -301,30 +319,57 @@ def score_variant(c, loci, fas, bams):
     row["four_counter"] = int(all(x == "r" for x in parents))
     for h in (0, 1):
         row[f"h{h+1}_positive"] = int(assembly.get(("child", h)) == "v")
+    return row
 
-    # Read evidence on each person's own assembly.
+
+def needs_reads(row):
+    """True if the reads of a candidate (an assembly row) are counted: no parent's assembly has the new allele."""
+    return not int(row["parent_shared"]) and int(row["contexts"]) > 0
+
+
+def may_pass(row):
+    """True if a candidate counted at the strict placements may still pass with any filter options: the child
+    has a new-allele read on a positive haplotype or STRONG_CHILD reads, and no parent's reads show it yet.
+    Only then are the parents also read at the copies."""
+    v = row["child_v"]
+    return (v >= 1 and (int(row["h1_positive"]) or int(row["h2_positive"]) or v >= STRONG_CHILD)
+            and not any(is_inherited(row[p+"_v"], row[p+"_r"]) or is_inherited(row[p+"_v_mq30"], row[p+"_r_mq30"])
+                        for p in PARENTS))
+
+
+def score_reads(c, row, loci, copies, fas, bams):
+    """Return the read fields and status of one variant with its assembly fields ROW.
+
+    LOCI holds the strict placements {(role, h): Placement}; COPIES the relaxed ones of the parents
+    {(parent, h): [Placement]}; a molecule seen at both counts as strict. BAMS is {(role, technology): BAM on the
+    person's diploid genome}.
+    """
+    contexts, unclear = variant_contexts(c, fas)
+    row = dict(row)
+    for role in PARENTS:
+        row[role+"_missing"] = sum((role, h) not in loci and not copies.get((role, h)) for h in (0, 1))
+        row[role+"_saturated"] = sum(any(p.saturated for p in copies.get((role, h), ())) for h in (0, 1))
     reads = {role: {} for role in ROLES}
-    if contexts and not row["parent_shared"]:
-        for (role, h), site in loci.items():
-            for (r, technology, target), bam in bams.items():
-                if r == role and target == "native":
-                    recruit_reads(bam, site[:3], h, reads[role], technology)
+    for (role, h), p in loci.items():
+        for (r, technology), bam in bams.items():
+            if r == role:
+                recruit_reads(bam, (p.contig, p.start, p.end), h, reads[role], technology, True)
     count_support(row, reads, contexts, unclear)
-    status = decide_status(row, **DEFAULTS)
-
-    # Reference reads for every candidate with child support that the parents do not already
-    # exclude; passing ones too, since a parental copy may only show up on the reference.
-    site = loci.get(("reference", 0))
-    if (site and status not in ("inherited_reads", "parent_assembly_shared")
-            and row["child_v"] >= RESCUE_CHILD
-            and (row["h1_positive"] or row["h2_positive"] or row["child_v"] >= STRONG_CHILD)):
-        for (role, technology, target), bam in bams.items():
-            if target == "reference":
-                recruit_reads(bam, site[:3], None, reads[role], technology, reference=True)
-        row["reference_used"] = 1
+    if copies and may_pass(row):
+        for (role, h), places in copies.items():
+            for p in places:
+                for (r, technology), bam in bams.items():
+                    if r == role:
+                        recruit_reads(bam, (p.contig, p.start, p.end), h, reads[role], technology, False)
         count_support(row, reads, contexts, unclear)
-        status = decide_status(row, **DEFAULTS)
-    row["status"] = status
+    row["status"] = decide_status(row, **DEFAULTS)
+    return row
+
+
+def skip_reads(row, fields):
+    """Return the evidence row, of FIELDS, of a candidate whose reads are not counted."""
+    row = {**{k: "." if k.endswith("_vaf") else 0 for k in fields}, **row}
+    row["status"] = decide_status(row, **DEFAULTS)
     return row
 
 
@@ -337,8 +382,8 @@ def parse_variant(row):
 
 
 def ont_roles(bams):
-    """Return the roles with ONT reads among the BAM keys (role, technology, target)."""
-    return {role for role, technology, _ in bams if technology != "hifi"}
+    """Return the roles with ONT reads among the BAM keys (role, technology)."""
+    return {role for role, technology in bams if technology != "hifi"}
 
 
 def list_evidence_fields(roles):
